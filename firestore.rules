@@ -1,0 +1,231 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 200));
+    }
+
+    // Validation Blueprints (synchronized verbatim with firebase-blueprint.json)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'preferredEngine', 'gemmaEndpoint',
+          'gemmaModel', 'mmrLambda', 'timeDecayRate', 'explorationAlpha',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'preferredEngine', 'gemmaEndpoint',
+          'gemmaModel', 'mmrLambda', 'timeDecayRate', 'explorationAlpha',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.preferredEngine is string && data.preferredEngine in ['gemini', 'gemma']
+        && data.gemmaEndpoint is string && data.gemmaEndpoint.size() <= 200
+        && data.gemmaModel is string && data.gemmaModel.size() <= 64
+        && data.mmrLambda is number && data.mmrLambda >= 0 && data.mmrLambda <= 1
+        && data.timeDecayRate is number && data.timeDecayRate >= 0 && data.timeDecayRate <= 1
+        && data.explorationAlpha is number && data.explorationAlpha >= 0 && data.explorationAlpha <= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubscription(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'url', 'sourceType', 'category', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'url', 'sourceType', 'category', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.url is string && data.url.size() >= 8 && data.url.size() <= 500
+        && data.sourceType is string && data.sourceType in ['rss', 'blog', 'social']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedArticle(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'url', 'sourceName', 'sourceType', 'category',
+          'summary', 'keyPoints', 'tags', 'engineUsed', 'bookmarked',
+          'liked', 'dismissed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'url', 'sourceName', 'sourceType', 'category',
+          'summary', 'keyPoints', 'tags', 'engineUsed', 'bookmarked',
+          'liked', 'dismissed', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 500
+        && data.sourceName is string && data.sourceName.size() >= 1 && data.sourceName.size() <= 100
+        && data.sourceType is string && data.sourceType in ['rss', 'blog', 'social']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.summary is string && data.summary.size() <= 1500
+        && isValidStringList(data.keyPoints, 8)
+        && isValidStringList(data.tags, 10)
+        && data.engineUsed is string && data.engineUsed in ['gemini', 'gemma', 'none']
+        && data.bookmarked is bool
+        && data.liked is bool
+        && data.dismissed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReadingEvent(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'articleId', 'articleTitle', 'category', 'tags',
+          'eventType', 'weight', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'articleId', 'articleTitle', 'category', 'tags',
+          'eventType', 'weight', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.articleId)
+        && data.articleTitle is string && data.articleTitle.size() >= 1 && data.articleTitle.size() <= 240
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && isValidStringList(data.tags, 10)
+        && data.eventType is string && data.eventType in ['view', 'summarize', 'bookmark', 'like', 'dismiss']
+        && data.weight is number && data.weight >= -5 && data.weight <= 5
+        && data.createdAt is timestamp;
+    }
+
+    // User profile & subcollections
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['preferredEngine', 'gemmaEndpoint', 'gemmaModel', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['mmrLambda', 'timeDecayRate', 'explorationAlpha', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'preferredEngine', 'gemmaEndpoint', 'gemmaModel',
+            'mmrLambda', 'timeDecayRate', 'explorationAlpha', 'updatedAt'
+          ])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /subscriptions/{subId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(subId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(subId)
+          && isValidSubscription(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(subId)
+          && isValidSubscription(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'url', 'sourceType', 'category', 'enabled', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(subId) && parentUserExists(userId);
+      }
+
+      match /savedArticles/{articleId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(articleId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(articleId)
+          && isValidSavedArticle(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(articleId)
+          && isValidSavedArticle(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['bookmarked', 'liked', 'dismissed', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'keyPoints', 'tags', 'category', 'engineUsed', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(articleId) && parentUserExists(userId);
+      }
+
+      match /readingEvents/{eventId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(eventId) && parentUserExists(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidReadingEvent(incoming(), userId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(eventId) && parentUserExists(userId);
+      }
+    }
+  }
+}

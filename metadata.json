@@ -1,0 +1,6 @@
+{
+  "name": "墨流 FolioStream — 智能多源资讯聚合与研读台",
+  "description": "多源 RSS、博客与社交媒体聚合阅读器，支持本地 Gemma 与外部 Gemini 双引擎文章总结分类、基于 NRMS/TF-IDF/Time-Decay/LinUCB/MMR 的混合个性化推荐引擎、多轮 Gemini 研读对话与图片深度解析。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
