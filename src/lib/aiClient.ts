@@ -185,15 +185,21 @@ export async function summarizeWithLocalGemma(
 
 export async function sendGeminiChatMessage(params: {
   messages: Array<{ role: 'user' | 'model'; content: string }>;
-  model: GeminiChatModel;
+  model?: GeminiChatModel;
+  userId?: string;
   articleContext?: Article | null;
 }): Promise<{ reply: string; model: GeminiChatModel; timestamp: string }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (params.userId) {
+    headers['X-User-Id'] = params.userId;
+  }
   const res = await fetch('/api/gemini/chat', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       messages: params.messages,
-      model: params.model,
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.userId ? { userId: params.userId } : {}),
       articleContext: params.articleContext
         ? {
             title: params.articleContext.title,
@@ -210,6 +216,141 @@ export async function sendGeminiChatMessage(params: {
     throw new Error(data.error || 'Gemini 对话请求失败');
   }
   return data;
+}
+
+export async function streamGeminiChatMessage(params: {
+  messages: Array<{ role: 'user' | 'model'; content: string }>;
+  model?: GeminiChatModel;
+  userId?: string;
+  articleContext?: Article | null;
+  signal?: AbortSignal;
+  onMeta?: (meta: { model: GeminiChatModel }) => void;
+  onDelta: (chunk: string) => void;
+  onDone?: (payload: { reply: string; model: GeminiChatModel; timestamp: string }) => void;
+}): Promise<{ reply: string; model: GeminiChatModel; timestamp: string }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (params.userId) {
+    headers['X-User-Id'] = params.userId;
+  }
+
+  const res = await fetch('/api/gemini/chat/stream', {
+    method: 'POST',
+    headers,
+    signal: params.signal,
+    body: JSON.stringify({
+      messages: params.messages,
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.userId ? { userId: params.userId } : {}),
+      articleContext: params.articleContext
+        ? {
+            title: params.articleContext.title,
+            sourceName: params.articleContext.sourceName,
+            category: params.articleContext.category,
+            summary: params.articleContext.aiSummary?.summary ?? params.articleContext.excerpt,
+            content: params.articleContext.content,
+          }
+        : undefined,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(
+      (errBody as { error?: string }).error || `Gemini 流式对话请求失败 (HTTP ${res.status})`,
+    );
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error('当前浏览器不支持流式响应读取。');
+  }
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let accumulated = '';
+  let resolvedModel: GeminiChatModel = params.model ?? 'gemini-4-hydrogen';
+  let resolvedTimestamp = new Date().toISOString();
+
+  const handleSseBlock = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payloadStr = dataLines.join('\n').trim();
+    if (!payloadStr || payloadStr === '[DONE]') return;
+
+    let parsed: {
+      type?: string;
+      model?: GeminiChatModel;
+      text?: string;
+      reply?: string;
+      timestamp?: string;
+      error?: string;
+    };
+    try {
+      parsed = JSON.parse(payloadStr);
+    } catch {
+      return;
+    }
+
+    if (parsed.type === 'meta' && parsed.model) {
+      resolvedModel = parsed.model;
+      params.onMeta?.({ model: parsed.model });
+    } else if (parsed.type === 'delta' && typeof parsed.text === 'string') {
+      accumulated += parsed.text;
+      params.onDelta(parsed.text);
+    } else if (parsed.type === 'done') {
+      if (parsed.model) resolvedModel = parsed.model;
+      if (parsed.timestamp) resolvedTimestamp = parsed.timestamp;
+      if (typeof parsed.reply === 'string' && parsed.reply.length > accumulated.length) {
+        const missing = parsed.reply.slice(accumulated.length);
+        accumulated = parsed.reply;
+        if (missing) params.onDelta(missing);
+      }
+      params.onDone?.({
+        reply: accumulated,
+        model: resolvedModel,
+        timestamp: resolvedTimestamp,
+      });
+    } else if (parsed.type === 'error') {
+      throw new Error(parsed.error || '流式对话生成中断，请稍后重试。');
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        if (block.trim()) {
+          handleSseBlock(block);
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      handleSseBlock(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return {
+    reply: accumulated,
+    model: resolvedModel,
+    timestamp: resolvedTimestamp,
+  };
 }
 
 export async function analyzeImageWithGemini(params: {

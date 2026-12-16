@@ -16,7 +16,8 @@ export const INTERACTION_WEIGHTS: Record<InteractionType, number> = {
 
 export const DEFAULT_RECOMMENDER_PARAMS: RecommenderParams = {
   mmrLambda: 0.72,
-  timeDecayRate: 0.06,
+  timeDecayRate: 0.08,
+  freshnessWeight: 0.32,
   explorationAlpha: 0.18,
   topicBoosts: {
     'AI 前沿': 0.8,
@@ -299,19 +300,30 @@ function buildRecommendationReason(
   return `综合质量与兴趣匹配推荐 · ${article.category}`;
 }
 
+function deterministicRefreshJitter(articleId: string, refreshSeed: number): number {
+  let h = (refreshSeed ^ 0x9e3779b9) >>> 0;
+  for (let i = 0; i < articleId.length; i++) {
+    h = Math.imul(h ^ articleId.charCodeAt(i), 2654435761) >>> 0;
+  }
+  h = ((h ^ (h >>> 16)) * 2246822507) >>> 0;
+  // Map to [-1, +1]
+  return ((h % 10000) / 5000) - 1;
+}
+
 /**
  * Multi-Stage Hybrid Recommender:
  * 1. TF-IDF + NRMS-style attention profile relevance
- * 2. Exponential time decay freshness
+ * 2. Exponential time decay freshness with explicit configurable `freshnessWeight`
  * 3. LinUCB exploration bonus
- * 4. Editorial quality prior
- * 5. MMR iterative diversity re-ranking
+ * 4. Editorial quality prior + unread recency preference
+ * 5. MMR iterative diversity re-ranking + per-refresh exploration reset seed
  */
 export function rankArticles(
   articles: Article[],
   events: ReadingEvent[],
   params: RecommenderParams = DEFAULT_RECOMMENDER_PARAMS,
   nowMs: number = Date.now(),
+  options?: { refreshSeed?: number },
 ): RankedArticle[] {
   if (articles.length === 0) return [];
 
@@ -329,6 +341,17 @@ export function rankArticles(
     1,
     ...Array.from(tagAffinity.values()).map((v) => Math.abs(v)),
   );
+
+  // Explicit recency weight (time factor) blended with relevance, quality, and exploration
+  const wFreshness = Math.max(
+    0.1,
+    Math.min(0.6, typeof params.freshnessWeight === 'number' ? params.freshnessWeight : 0.32),
+  );
+  const remainingWeight = 1 - wFreshness;
+  const wRelevance = remainingWeight * 0.58;
+  const wQuality = remainingWeight * 0.24;
+  const wExplore = remainingWeight * 0.18;
+  const refreshSeed = options?.refreshSeed && options.refreshSeed > 0 ? options.refreshSeed : 0;
 
   // Stage 1-2: Base utility score per candidate
   const candidates = articles
@@ -356,7 +379,16 @@ export function rankArticles(
       // Blend semantic TF-IDF overlap with NRMS-style category/tag affinity + explicit boost
       const hasHistory = totalInteractions > 0;
       const contentRelevance = hasHistory
-        ? Math.max(0.05, Math.min(1, 0.42 * cosSim + 0.28 * ((catNorm + 1) / 2) + 0.15 * ((tagNorm + 1) / 2) + 0.15 * ((explicitBoost + 0.5) / 1.5)))
+        ? Math.max(
+            0.05,
+            Math.min(
+              1,
+              0.42 * cosSim +
+                0.28 * ((catNorm + 1) / 2) +
+                0.15 * ((tagNorm + 1) / 2) +
+                0.15 * ((explicitBoost + 0.5) / 1.5),
+            ),
+          )
         : Math.max(0.15, Math.min(1, 0.45 + 0.45 * explicitBoost));
 
       const freshness = computeFreshnessScore(article.publishedAt, nowMs, params.timeDecayRate);
@@ -367,12 +399,21 @@ export function rankArticles(
         params.explorationAlpha,
       );
       const qualityPrior = computeQualityPrior(article);
+      const readPenalty = article.read ? 0.06 : 0;
 
-      const baseUtility =
-        0.48 * contentRelevance +
-        0.22 * freshness +
-        0.18 * qualityPrior +
-        0.12 * Math.min(1, explorationBonus * 2.2);
+      // Per-refresh recommendation reset jitter (rotates comparable items cleanly while honoring recency)
+      const refreshDelta =
+        refreshSeed > 0 ? deterministicRefreshJitter(article.id, refreshSeed) * 0.065 : 0;
+
+      const baseUtility = Math.max(
+        0.05,
+        wRelevance * contentRelevance +
+          wFreshness * freshness +
+          wQuality * qualityPrior +
+          wExplore * Math.min(1, explorationBonus * 2.2) -
+          readPenalty +
+          refreshDelta,
+      );
 
       return {
         article,
@@ -416,7 +457,10 @@ export function rankArticles(
     }
 
     const [chosen] = remaining.splice(bestIndex, 1);
-    const normalizedDisplayScore = Math.max(0.1, Math.min(0.99, chosen.baseUtility - bestPenalty * 0.35));
+    const normalizedDisplayScore = Math.max(
+      0.1,
+      Math.min(0.99, chosen.baseUtility - bestPenalty * 0.35),
+    );
 
     selected.push({
       article: chosen.article,

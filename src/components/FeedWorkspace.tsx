@@ -25,6 +25,7 @@ const SOURCE_LABELS: Record<SourceType, string> = {
   rss: 'RSS',
   blog: '博客',
   social: '社交媒体',
+  video: '视频',
 };
 
 function formatRelativeTime(iso: string): string {

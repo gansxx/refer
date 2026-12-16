@@ -12,7 +12,11 @@
     scroll-behavior: smooth;
   }
 
-  h1, h2, .font-editorial {
+  h1, h2 {
+    text-wrap: balance;
+  }
+
+  .font-editorial {
     font-family: var(--font-serif);
     text-wrap: balance;
   }
@@ -20,6 +24,15 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -2,16 +2,21 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>墨流 FolioStream — 智能多源资讯聚合与研读台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>墨流 FolioStream — Android 客户端与云端推荐管理台</title>
     <meta
       name="description"
-      content="多源 RSS、博客与社交媒体聚合阅读器，支持本地 Gemma 与外部 Gemini 双引擎文章总结分类、混合个性化推荐算法、多轮 Gemini 研读对话与图片深度解析。"
+      content="端云解耦的多源 RSS、博客与社交媒体智能阅读平台：Android 客户端搭载 LiteRT-LM 本地 Gemma 与自动总结，服务端 Web 面板承载混合推荐引擎、内容管理、用户管理与云端模型路由。"
     />
-    <meta property="og:title" content="墨流 FolioStream — 智能多源资讯聚合与研读台" />
+    <meta property="og:title" content="墨流 FolioStream — Android 客户端与云端推荐管理台" />
     <meta
       property="og:description"
-      content="多源 RSS、博客与社交媒体聚合阅读器，支持本地 Gemma 与外部 Gemini 双引擎总结分类与个性化推荐。"
+      content="端云解耦的多源 RSS、博客与社交媒体智能阅读平台，支持 LiteRT-LM 本地 Gemma 与云端 Gemini。"
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -22,7 +27,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#F8F9FA] text-[#111827] antialiased selection:bg-[#1D4ED8]/15 selection:text-[#1D4ED8]">
+  <body class="bg-black text-white antialiased selection:bg-[#FF5C00]/30 selection:text-white">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

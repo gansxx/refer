@@ -155,3 +155,53 @@ test('cosineSimilarity returns 1 for identical non-empty vectors and 0 for ortho
   assert.ok(Math.abs(cosineSimilarity(v1, v1) - 1) < 1e-6);
   assert.equal(cosineSimilarity(v1, v2), 0);
 });
+
+test('freshnessWeight prioritizes newer articles over older articles with identical relevance', () => {
+  const freshArt = makeArticle({
+    id: 'fresh-art',
+    title: 'Distributed Storage Benchmark 2026',
+    publishedAt: '2026-12-12T07:30:00Z',
+    category: '系统工程',
+    tags: ['存储'],
+  });
+  const oldArt = makeArticle({
+    id: 'old-art',
+    title: 'Distributed Storage Benchmark Archive',
+    publishedAt: '2026-11-20T07:30:00Z',
+    category: '系统工程',
+    tags: ['存储'],
+  });
+
+  const ranked = rankArticles(
+    [oldArt, freshArt],
+    [],
+    {
+      ...DEFAULT_RECOMMENDER_PARAMS,
+      freshnessWeight: 0.45,
+      timeDecayRate: 0.12,
+      explorationAlpha: 0,
+      topicBoosts: {},
+    },
+    NOW,
+  );
+
+  assert.equal(ranked[0].article.id, 'fresh-art');
+  assert.ok(ranked[0].breakdown.freshness > ranked[1].breakdown.freshness);
+  assert.ok(ranked[0].finalScore > ranked[1].finalScore);
+});
+
+test('refreshSeed resets recommendation scores across client refreshes deterministically', () => {
+  const items = [
+    makeArticle({ id: 'r1', title: 'Article One', publishedAt: '2026-12-12T07:00:00Z', category: 'AI 前沿' }),
+    makeArticle({ id: 'r2', title: 'Article Two', publishedAt: '2026-12-12T06:50:00Z', category: '系统工程' }),
+    makeArticle({ id: 'r3', title: 'Article Three', publishedAt: '2026-12-12T06:40:00Z', category: '芯片硬件' }),
+  ];
+
+  const run1 = rankArticles(items, [], DEFAULT_RECOMMENDER_PARAMS, NOW, { refreshSeed: 101 });
+  const run2 = rankArticles(items, [], DEFAULT_RECOMMENDER_PARAMS, NOW, { refreshSeed: 99999 });
+
+  const scores1 = run1.map((r) => `${r.article.id}:${r.finalScore.toFixed(4)}`).join(',');
+  const scores2 = run2.map((r) => `${r.article.id}:${r.finalScore.toFixed(4)}`).join(',');
+  assert.notEqual(scores1, scores2);
+});
+

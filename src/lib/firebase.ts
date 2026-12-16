@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  onAuthStateChanged,
   signInWithPopup,
   signOut,
   type User,
@@ -33,9 +34,26 @@ import type {
 } from '../types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 export const auth = getAuth(app);
+
+export const SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
+
 const googleProvider = new GoogleAuthProvider();
+for (const scope of SCOPES) {
+  googleProvider.addScope(scope);
+}
+
+// Keep Google Workspace OAuth access token strictly in memory (never localStorage/sessionStorage)
+let isGoogleSigningIn = false;
+let cachedWorkspaceAccessToken: string | null = null;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user && !isGoogleSigningIn) {
+    cachedWorkspaceAccessToken = null;
+  }
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -90,6 +108,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (!firestoreDatabaseId) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -106,11 +125,44 @@ export function sanitizeDocId(raw: string): string {
 }
 
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  isGoogleSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedWorkspaceAccessToken = credential.accessToken;
+    }
+    return result.user;
+  } finally {
+    isGoogleSigningIn = false;
+  }
+}
+
+export async function signInWithGoogleDrive(): Promise<{ user: User; accessToken: string }> {
+  isGoogleSigningIn = true;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('未能获取 Google Drive 访问令牌，请在弹窗中同意授权后重试。');
+    }
+    cachedWorkspaceAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: credential.accessToken };
+  } finally {
+    isGoogleSigningIn = false;
+  }
+}
+
+export function getWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceAccessToken;
+}
+
+export function clearWorkspaceAccessToken(): void {
+  cachedWorkspaceAccessToken = null;
 }
 
 export async function signOutUser(): Promise<void> {
+  cachedWorkspaceAccessToken = null;
   await signOut(auth);
 }
 

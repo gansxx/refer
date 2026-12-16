@@ -1,0 +1,11 @@
+{
+  "name": "墨流 FolioStream — Android 智能阅读客户端",
+  "short_name": "墨流 Folo",
+  "description": "多源 RSS、博客与社交媒体阅读器，端侧搭载 LiteRT-LM Gemma 本地推理引擎，服务端解耦混合推荐与云端 Gemini 管理面板。",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "lang": "zh-CN"
+}
