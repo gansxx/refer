@@ -3,6 +3,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   type User,
@@ -159,6 +160,16 @@ export function getWorkspaceAccessToken(): string | null {
 
 export function clearWorkspaceAccessToken(): void {
   cachedWorkspaceAccessToken = null;
+}
+
+export async function signInWithEmailPassword(email: string, password: string): Promise<User> {
+  const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return result.user;
+}
+
+export async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
+  if (!auth.currentUser) return null;
+  return await auth.currentUser.getIdToken(forceRefresh);
 }
 
 export async function signOutUser(): Promise<void> {

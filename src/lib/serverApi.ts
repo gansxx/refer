@@ -6,7 +6,7 @@ import type {
   ClientRefreshResult,
   CloudAIConfig,
   FetchMode,
-  GeminiSummaryModel,
+  FetchRunLog,
   InteractionType,
   ManagedUser,
   PaginatedResult,
@@ -21,8 +21,8 @@ import type {
   TrafficLogItem,
   TrafficOverview,
   TranslationTargetLang,
-  FetchRunLog,
 } from '../types';
+import { buildApiUrl, buildAuthHeaders } from './apiConfig';
 
 export interface ClientFeedResponse {
   userId: string;
@@ -30,17 +30,29 @@ export interface ClientFeedResponse {
   subscriptions: SubscriptionSource[];
   cloudPolicy: {
     enableCloudFallback: boolean;
-    defaultSummaryModel: GeminiSummaryModel;
+    defaultSummaryModel: string;
     defaultChatModel: string;
     apiKeyConfigured: boolean;
   };
 }
 
+export interface AuthenticatedAdminUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: 'admin' | 'editor' | 'reader';
+  authMethod: 'firebase' | 'local-test-key';
+}
+
 export interface AdminAuthStatus {
+  authMode?: 'firebase-allowlist';
+  firebaseProjectId?: string;
+  localTestKeyEnabled?: boolean;
   configured: boolean;
   needsSetup: boolean;
-  source: 'env' | 'first-run-claim' | 'unset';
+  source: string;
   authenticated: boolean;
+  user?: AuthenticatedAdminUser;
 }
 
 export interface AdminOverviewResponse {
@@ -69,47 +81,49 @@ export interface AdminOverviewResponse {
   trafficOverview: TrafficOverview;
 }
 
-function authHeaders(token: string): Record<string, string> {
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-}
-
-function userHeaders(userId?: string): Record<string, string> {
-  const h: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (userId) h['X-User-Id'] = userId;
-  return h;
-}
-
 async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || fallbackMsg);
+    const err = new Error((data as { error?: string }).error || fallbackMsg) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }
 
 // =========================================================================
-// Client APIs (Per-User Android Folo Client -> Server)
+// Client APIs (Per-User Android / Web Client -> Decoupled Backend API)
 // =========================================================================
+
+export async function checkBackendHealth(): Promise<{
+  ok: boolean;
+  authMode?: string;
+  firebaseProjectId?: string;
+  localTestKeyEnabled?: boolean;
+  geminiConfigured?: boolean;
+}> {
+  const res = await fetch(buildApiUrl('/api/health'));
+  return parseJsonOrThrow(res, '无法连接到后端服务');
+}
 
 export async function syncClientUserToServer(input: {
   id: string;
   displayName: string;
   email: string;
 }): Promise<{ user: ManagedUser }> {
-  const res = await fetch('/api/client/user/sync', {
+  const res = await fetch(buildApiUrl('/api/client/user/sync'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(input),
   });
   return parseJsonOrThrow(res, '同步用户档案失败');
 }
 
 export async function fetchClientFeed(userId: string): Promise<ClientFeedResponse> {
-  const res = await fetch(`/api/client/feed?userId=${encodeURIComponent(userId)}`, {
-    headers: userId ? { 'X-User-Id': userId } : undefined,
+  const res = await fetch(buildApiUrl(`/api/client/feed?userId=${encodeURIComponent(userId)}`), {
+    headers: await buildAuthHeaders({ userId, includeJsonContentType: false }),
   });
   return parseJsonOrThrow<ClientFeedResponse>(res, '无法从服务端加载推荐阅读流');
 }
@@ -118,9 +132,9 @@ export async function refreshClientSubscriptions(
   userId: string,
   options?: { force?: boolean; sourceId?: string },
 ): Promise<ClientRefreshResult> {
-  const res = await fetch('/api/client/refresh', {
+  const res = await fetch(buildApiUrl('/api/client/refresh'), {
     method: 'POST',
-    headers: userHeaders(userId),
+    headers: await buildAuthHeaders({ userId }),
     body: JSON.stringify({
       userId,
       force: Boolean(options?.force),
@@ -134,8 +148,8 @@ export async function fetchRecommendedSources(
   userId: string,
 ): Promise<{ userId: string; recommendedSources: RecommendedSource[] }> {
   const res = await fetch(
-    `/api/client/recommended-sources?userId=${encodeURIComponent(userId)}`,
-    { headers: userId ? { 'X-User-Id': userId } : undefined },
+    buildApiUrl(`/api/client/recommended-sources?userId=${encodeURIComponent(userId)}`),
+    { headers: await buildAuthHeaders({ userId, includeJsonContentType: false }) },
   );
   return parseJsonOrThrow(res, '无法加载推荐订阅源');
 }
@@ -145,9 +159,9 @@ export async function postClientEvent(
   eventType: InteractionType,
   userId: string,
 ): Promise<{ event: ReadingEvent; rankedArticles: RankedArticle[] }> {
-  const res = await fetch('/api/client/events', {
+  const res = await fetch(buildApiUrl('/api/client/events'), {
     method: 'POST',
-    headers: userHeaders(userId),
+    headers: await buildAuthHeaders({ userId }),
     body: JSON.stringify({ articleId, eventType, userId }),
   });
   return parseJsonOrThrow(res, '上报阅读行为失败');
@@ -158,9 +172,9 @@ export async function markClientArticleRead(
   read: boolean,
   userId: string,
 ): Promise<{ article: Article }> {
-  const res = await fetch(`/api/client/articles/${encodeURIComponent(articleId)}/read`, {
+  const res = await fetch(buildApiUrl(`/api/client/articles/${encodeURIComponent(articleId)}/read`), {
     method: 'POST',
-    headers: userHeaders(userId),
+    headers: await buildAuthHeaders({ userId }),
     body: JSON.stringify({ read, userId }),
   });
   return parseJsonOrThrow(res, '更新已读状态失败');
@@ -170,9 +184,9 @@ export async function markAllClientArticlesRead(
   userId: string,
   sourceId?: string,
 ): Promise<{ markedCount: number; rankedArticles: RankedArticle[] }> {
-  const res = await fetch('/api/client/articles/mark-all-read', {
+  const res = await fetch(buildApiUrl('/api/client/articles/mark-all-read'), {
     method: 'POST',
-    headers: userHeaders(userId),
+    headers: await buildAuthHeaders({ userId }),
     body: JSON.stringify({ sourceId, userId }),
   });
   return parseJsonOrThrow(res, '批量标记已读失败');
@@ -182,11 +196,14 @@ export async function fetchArticleFullText(
   articleId: string,
   userId?: string,
 ): Promise<{ article: Article; paragraphsCount: number }> {
-  const res = await fetch(`/api/client/articles/${encodeURIComponent(articleId)}/fetch-fulltext`, {
-    method: 'POST',
-    headers: userHeaders(userId),
-    body: JSON.stringify({ userId }),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/client/articles/${encodeURIComponent(articleId)}/fetch-fulltext`),
+    {
+      method: 'POST',
+      headers: await buildAuthHeaders({ userId }),
+      body: JSON.stringify({ userId }),
+    },
+  );
   return parseJsonOrThrow(res, '抓取原文正文失败');
 }
 
@@ -195,21 +212,24 @@ export async function saveClientArticleSummary(
   aiSummary: AISummaryResult,
   userId: string,
 ): Promise<{ article: Article }> {
-  const res = await fetch(`/api/client/articles/${encodeURIComponent(articleId)}/summary`, {
-    method: 'POST',
-    headers: userHeaders(userId),
-    body: JSON.stringify({ aiSummary, userId }),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/client/articles/${encodeURIComponent(articleId)}/summary`),
+    {
+      method: 'POST',
+      headers: await buildAuthHeaders({ userId }),
+      body: JSON.stringify({ aiSummary, userId }),
+    },
+  );
   return parseJsonOrThrow(res, '同步摘要失败');
 }
 
 export async function summarizeViaCloudGemini(
   article: Article,
-  options?: { deepMode?: boolean; model?: GeminiSummaryModel; userId?: string },
+  options?: { deepMode?: boolean; model?: string; userId?: string },
 ): Promise<AISummaryResult> {
-  const res = await fetch('/api/gemini/summarize', {
+  const res = await fetch(buildApiUrl('/api/gemini/summarize'), {
     method: 'POST',
-    headers: userHeaders(options?.userId),
+    headers: await buildAuthHeaders({ userId: options?.userId }),
     body: JSON.stringify({
       articleId: article.id,
       title: article.title,
@@ -226,15 +246,15 @@ export async function summarizeViaCloudGemini(
 
 export async function translateArticleViaCloudGemini(
   article: Article,
-  options: { targetLang: TranslationTargetLang; model?: GeminiSummaryModel; userId?: string },
+  options: { targetLang: TranslationTargetLang; model?: string; userId?: string },
 ): Promise<ArticleTranslation> {
   const paragraphs = (article.content || article.excerpt)
     .split(/\n+/)
     .map((p) => p.trim())
     .filter(Boolean);
-  const res = await fetch('/api/gemini/translate', {
+  const res = await fetch(buildApiUrl('/api/gemini/translate'), {
     method: 'POST',
-    headers: userHeaders(options.userId),
+    headers: await buildAuthHeaders({ userId: options.userId }),
     body: JSON.stringify({
       articleId: article.id,
       title: article.title,
@@ -252,11 +272,14 @@ export async function saveClientArticleTranslation(
   translation: ArticleTranslation,
   userId: string,
 ): Promise<{ article: Article }> {
-  const res = await fetch(`/api/client/articles/${encodeURIComponent(articleId)}/translation`, {
-    method: 'POST',
-    headers: userHeaders(userId),
-    body: JSON.stringify({ translation, userId }),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/client/articles/${encodeURIComponent(articleId)}/translation`),
+    {
+      method: 'POST',
+      headers: await buildAuthHeaders({ userId }),
+      body: JSON.stringify({ translation, userId }),
+    },
+  );
   return parseJsonOrThrow(res, '同步译文失败');
 }
 
@@ -264,9 +287,9 @@ export async function archiveVisionArticleToServer(
   article: Article,
   userId: string,
 ): Promise<{ article: Article; rankedArticles: RankedArticle[] }> {
-  const res = await fetch('/api/client/articles/vision-archive', {
+  const res = await fetch(buildApiUrl('/api/client/articles/vision-archive'), {
     method: 'POST',
-    headers: userHeaders(userId),
+    headers: await buildAuthHeaders({ userId }),
     body: JSON.stringify({ article, userId }),
   });
   return parseJsonOrThrow(res, '归档图文解析失败');
@@ -290,67 +313,66 @@ export async function addFeedSubscriptionOnServer(params: {
   subscriptions: SubscriptionSource[];
   recommendedSources?: RecommendedSource[];
 }> {
-  const res = await fetch('/api/feeds/fetch', {
+  const res = await fetch(buildApiUrl('/api/feeds/fetch'), {
     method: 'POST',
-    headers: userHeaders(params.userId),
+    headers: await buildAuthHeaders({ userId: params.userId }),
     body: JSON.stringify({ ...params, saveToServer: true }),
   });
   return parseJsonOrThrow(res, '抓取并保存订阅源失败');
 }
 
 // =========================================================================
-// Server Web Admin Console APIs (Bearer Token in React Memory)
+// Server Web Admin Console APIs (Firebase Allowlist / Local Test Key)
 // =========================================================================
 
-export async function fetchAdminAuthStatus(token?: string): Promise<AdminAuthStatus> {
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch('/api/admin/auth/status', { headers });
-  return parseJsonOrThrow<AdminAuthStatus>(res, '无法检查管理员认证状态');
-}
-
-export async function setupAdminPasscode(
-  passcode: string,
-): Promise<{ token: string; expiresAt: string }> {
-  const res = await fetch('/api/admin/auth/setup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
+export async function fetchAdminAuthStatus(options?: {
+  idToken?: string;
+  localTestKey?: string;
+}): Promise<AdminAuthStatus> {
+  const res = await fetch(buildApiUrl('/api/admin/auth/status'), {
+    headers: await buildAuthHeaders({
+      includeJsonContentType: false,
+      idToken: options?.idToken,
+      localTestKey: options?.localTestKey,
+    }),
   });
-  return parseJsonOrThrow(res, '初始化管理员口令失败');
+  return parseJsonOrThrow<AdminAuthStatus>(res, '无法检查服务端认证状态');
 }
 
-export async function loginAdminPasscode(
-  passcode: string,
-): Promise<{ token: string; expiresAt: string }> {
-  const res = await fetch('/api/admin/auth/login', {
+export async function verifyAdminAuth(params: {
+  idToken?: string;
+  localTestKey?: string;
+}): Promise<{ authenticated: boolean; user: AuthenticatedAdminUser }> {
+  const res = await fetch(buildApiUrl('/api/admin/auth/verify'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
+    headers: await buildAuthHeaders({
+      idToken: params.idToken,
+      localTestKey: params.localTestKey,
+    }),
+    body: JSON.stringify({
+      ...(params.idToken ? { idToken: params.idToken } : {}),
+      ...(params.localTestKey ? { localTestKey: params.localTestKey } : {}),
+    }),
   });
-  return parseJsonOrThrow(res, '管理员登录失败');
+  return parseJsonOrThrow(res, '服务端身份验证失败');
 }
 
-export async function logoutAdminSession(token: string): Promise<void> {
-  await fetch('/api/admin/auth/logout', {
+export async function logoutAdminSession(): Promise<void> {
+  await fetch(buildApiUrl('/api/admin/auth/logout'), {
     method: 'POST',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
   }).catch(() => undefined);
 }
 
-export async function fetchAdminOverview(
-  token: string,
-  targetUserId?: string,
-): Promise<AdminOverviewResponse> {
+export async function fetchAdminOverview(targetUserId?: string): Promise<AdminOverviewResponse> {
   const qs = targetUserId ? `?userId=${encodeURIComponent(targetUserId)}` : '';
-  const res = await fetch(`/api/admin/overview${qs}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/overview${qs}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow<AdminOverviewResponse>(res, '加载服务端管理数据失败');
 }
 
 export async function updateServerRecommenderConfig(
-  token: string,
   params: Partial<RecommenderParams>,
   userId: string,
 ): Promise<{
@@ -358,62 +380,55 @@ export async function updateServerRecommenderConfig(
   recommenderParams: RecommenderParams;
   rankedArticles: RankedArticle[];
 }> {
-  const res = await fetch('/api/admin/recommender/config', {
+  const res = await fetch(buildApiUrl('/api/admin/recommender/config'), {
     method: 'PUT',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify({ userId, params }),
   });
   return parseJsonOrThrow(res, '更新推荐算法参数失败');
 }
 
-export async function clearServerReadingEvents(
-  token: string,
-  userId: string,
-): Promise<{
+export async function clearServerReadingEvents(userId: string): Promise<{
   targetUserId: string;
   readingEvents: ReadingEvent[];
   rankedArticles: RankedArticle[];
 }> {
   const res = await fetch(
-    `/api/admin/recommender/events?userId=${encodeURIComponent(userId)}`,
+    buildApiUrl(`/api/admin/recommender/events?userId=${encodeURIComponent(userId)}`),
     {
       method: 'DELETE',
-      headers: authHeaders(token),
+      headers: await buildAuthHeaders({ includeJsonContentType: false }),
     },
   );
   return parseJsonOrThrow(res, '清空阅读行为历史失败');
 }
 
 export async function adminUpdateSchedulerConfig(
-  token: string,
   patch: Partial<
     Pick<SchedulerConfig, 'enabled' | 'intervalMinutes' | 'fetchFullContent' | 'autoSummarizeNew'>
   >,
 ): Promise<{ schedulerConfig: SchedulerConfig }> {
-  const res = await fetch('/api/admin/scheduler/config', {
+  const res = await fetch(buildApiUrl('/api/admin/scheduler/config'), {
     method: 'PUT',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(patch),
   });
   return parseJsonOrThrow(res, '更新定时拉取配置失败');
 }
 
-export async function adminRunSchedulerNow(
-  token: string,
-): Promise<{
+export async function adminRunSchedulerNow(): Promise<{
   schedulerConfig: SchedulerConfig;
   articles: Article[];
   subscriptions: SubscriptionSource[];
 }> {
-  const res = await fetch('/api/admin/scheduler/run-now', {
+  const res = await fetch(buildApiUrl('/api/admin/scheduler/run-now'), {
     method: 'POST',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
   });
   return parseJsonOrThrow(res, '执行立即增量拉取失败');
 }
 
 export async function adminRefreshSubscription(
-  token: string,
   subId: string,
   regenerateRecipe = false,
 ): Promise<{
@@ -425,10 +440,10 @@ export async function adminRefreshSubscription(
   articles: Article[];
 }> {
   const res = await fetch(
-    `/api/admin/content/subscriptions/${encodeURIComponent(subId)}/refresh`,
+    buildApiUrl(`/api/admin/content/subscriptions/${encodeURIComponent(subId)}/refresh`),
     {
       method: 'POST',
-      headers: authHeaders(token),
+      headers: await buildAuthHeaders(),
       body: JSON.stringify({ regenerateRecipe }),
     },
   );
@@ -436,91 +451,97 @@ export async function adminRefreshSubscription(
 }
 
 export async function adminPatchArticle(
-  token: string,
   articleId: string,
   patch: Partial<Article>,
 ): Promise<{ article: Article; rankedArticles: RankedArticle[] }> {
-  const res = await fetch(`/api/admin/content/articles/${encodeURIComponent(articleId)}`, {
-    method: 'PATCH',
-    headers: authHeaders(token),
-    body: JSON.stringify(patch),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/admin/content/articles/${encodeURIComponent(articleId)}`),
+    {
+      method: 'PATCH',
+      headers: await buildAuthHeaders(),
+      body: JSON.stringify(patch),
+    },
+  );
   return parseJsonOrThrow(res, '更新文章状态失败');
 }
 
 export async function adminDeleteArticle(
-  token: string,
   articleId: string,
 ): Promise<{ ok: boolean; articles: Article[] }> {
-  const res = await fetch(`/api/admin/content/articles/${encodeURIComponent(articleId)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/admin/content/articles/${encodeURIComponent(articleId)}`),
+    {
+      method: 'DELETE',
+      headers: await buildAuthHeaders({ includeJsonContentType: false }),
+    },
+  );
   return parseJsonOrThrow(res, '删除文章失败');
 }
 
 export async function adminPatchSubscription(
-  token: string,
   subId: string,
   patch: Partial<SubscriptionSource>,
 ): Promise<{ subscription: SubscriptionSource }> {
-  const res = await fetch(`/api/admin/content/subscriptions/${encodeURIComponent(subId)}`, {
-    method: 'PATCH',
-    headers: authHeaders(token),
-    body: JSON.stringify(patch),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/admin/content/subscriptions/${encodeURIComponent(subId)}`),
+    {
+      method: 'PATCH',
+      headers: await buildAuthHeaders(),
+      body: JSON.stringify(patch),
+    },
+  );
   return parseJsonOrThrow(res, '更新订阅源失败');
 }
 
 export async function adminDeleteSubscription(
-  token: string,
   subId: string,
 ): Promise<{ ok: boolean; subscriptions: SubscriptionSource[] }> {
-  const res = await fetch(`/api/admin/content/subscriptions/${encodeURIComponent(subId)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
+  const res = await fetch(
+    buildApiUrl(`/api/admin/content/subscriptions/${encodeURIComponent(subId)}`),
+    {
+      method: 'DELETE',
+      headers: await buildAuthHeaders({ includeJsonContentType: false }),
+    },
+  );
   return parseJsonOrThrow(res, '删除订阅源失败');
 }
 
-export async function adminCreateUser(
-  token: string,
-  input: { displayName: string; email: string; role: 'admin' | 'editor' | 'reader' },
-): Promise<{ user: ManagedUser; users: ManagedUser[] }> {
-  const res = await fetch('/api/admin/users', {
+export async function adminCreateUser(input: {
+  displayName: string;
+  email: string;
+  role: 'admin' | 'editor' | 'reader';
+}): Promise<{ user: ManagedUser; users: ManagedUser[] }> {
+  const res = await fetch(buildApiUrl('/api/admin/users'), {
     method: 'POST',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(input),
   });
-  return parseJsonOrThrow(res, '创建用户失败');
+  return parseJsonOrThrow(res, '新增可访问成员失败');
 }
 
 export async function adminPatchUser(
-  token: string,
   userId: string,
   patch: Partial<Pick<ManagedUser, 'displayName' | 'role' | 'status'>>,
 ): Promise<{ user: ManagedUser; users: ManagedUser[] }> {
-  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+  const res = await fetch(buildApiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
     method: 'PATCH',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(patch),
   });
-  return parseJsonOrThrow(res, '更新用户失败');
+  return parseJsonOrThrow(res, '更新成员权限失败');
 }
 
 export async function adminDeleteUser(
-  token: string,
   userId: string,
 ): Promise<{ ok: boolean; users: ManagedUser[] }> {
-  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+  const res = await fetch(buildApiUrl(`/api/admin/users/${encodeURIComponent(userId)}`), {
     method: 'DELETE',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
-  return parseJsonOrThrow(res, '删除用户失败');
+  return parseJsonOrThrow(res, '移除成员失败');
 }
 
 export async function adminUpdateCloudConfig(
-  token: string,
   patch: Partial<
     Pick<
       CloudAIConfig,
@@ -528,146 +549,140 @@ export async function adminUpdateCloudConfig(
     >
   >,
 ): Promise<{ cloudConfig: CloudAIConfig }> {
-  const res = await fetch('/api/admin/cloud-config', {
+  const res = await fetch(buildApiUrl('/api/admin/cloud-config'), {
     method: 'PUT',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(patch),
   });
   return parseJsonOrThrow(res, '更新云端模型路由配置失败');
 }
 
 export async function adminUpdateLifecycleConfig(
-  token: string,
   patch: Partial<ArticleLifecycleConfig>,
 ): Promise<{ lifecycleConfig: ArticleLifecycleConfig; storageStats: StorageCompressionStats }> {
-  const res = await fetch('/api/admin/lifecycle/config', {
+  const res = await fetch(buildApiUrl('/api/admin/lifecycle/config'), {
     method: 'PUT',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(patch),
   });
   return parseJsonOrThrow(res, '更新生命周期与压缩配置失败');
 }
 
-export async function adminRunLifecycleNow(token: string): Promise<{
+export async function adminRunLifecycleNow(): Promise<{
   purgedCount: number;
   compressedCount: number;
   stats: StorageCompressionStats;
   config: ArticleLifecycleConfig;
   articles: Article[];
 }> {
-  const res = await fetch('/api/admin/lifecycle/run', {
+  const res = await fetch(buildApiUrl('/api/admin/lifecycle/run'), {
     method: 'POST',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
   });
   return parseJsonOrThrow(res, '执行压缩与生命周期清理失败');
 }
 
-export async function adminFetchTraffic(
-  token: string,
-): Promise<{ trafficOverview: TrafficOverview }> {
-  const res = await fetch('/api/admin/traffic', {
-    headers: authHeaders(token),
+export async function adminFetchTraffic(): Promise<{ trafficOverview: TrafficOverview }> {
+  const res = await fetch(buildApiUrl('/api/admin/traffic'), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载流量统计失败');
 }
 
-export async function adminResetTraffic(
-  token: string,
-): Promise<{ trafficOverview: TrafficOverview }> {
-  const res = await fetch('/api/admin/traffic/reset', {
+export async function adminResetTraffic(): Promise<{ trafficOverview: TrafficOverview }> {
+  const res = await fetch(buildApiUrl('/api/admin/traffic/reset'), {
     method: 'POST',
-    headers: authHeaders(token),
+    headers: await buildAuthHeaders(),
   });
   return parseJsonOrThrow(res, '重置流量统计失败');
 }
 
-// =========================================================================
-// Paginated & Lazy-Loaded Admin List APIs
-// =========================================================================
-
-export async function fetchAdminArticlesPage(
-  token: string,
-  params: { page: number; pageSize: number; search?: string; filter?: string },
-): Promise<PaginatedResult<Article>> {
+export async function fetchAdminArticlesPage(params: {
+  page: number;
+  pageSize: number;
+  search?: string;
+  filter?: string;
+}): Promise<PaginatedResult<Article>> {
   const qs = new URLSearchParams({
     page: String(params.page),
     pageSize: String(params.pageSize),
     ...(params.search ? { search: params.search } : {}),
     ...(params.filter && params.filter !== 'all' ? { filter: params.filter } : {}),
   });
-  const res = await fetch(`/api/admin/articles?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/articles?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载分页文章列表失败');
 }
 
-export async function fetchAdminRankedPage(
-  token: string,
-  params: { userId: string; page: number; pageSize: number },
-): Promise<PaginatedResult<RankedArticle>> {
+export async function fetchAdminRankedPage(params: {
+  userId: string;
+  page: number;
+  pageSize: number;
+}): Promise<PaginatedResult<RankedArticle>> {
   const qs = new URLSearchParams({
     userId: params.userId,
     page: String(params.page),
     pageSize: String(params.pageSize),
   });
-  const res = await fetch(`/api/admin/recommender/ranked?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/recommender/ranked?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载分页推荐排序失败');
 }
 
-export async function fetchAdminSubscriptionsPage(
-  token: string,
-  params: { page: number; pageSize: number },
-): Promise<PaginatedResult<SubscriptionSource>> {
+export async function fetchAdminSubscriptionsPage(params: {
+  page: number;
+  pageSize: number;
+}): Promise<PaginatedResult<SubscriptionSource>> {
   const qs = new URLSearchParams({
     page: String(params.page),
     pageSize: String(params.pageSize),
   });
-  const res = await fetch(`/api/admin/subscriptions?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/subscriptions?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载分页订阅源列表失败');
 }
 
-export async function fetchAdminUsersPage(
-  token: string,
-  params: { page: number; pageSize: number },
-): Promise<PaginatedResult<ManagedUser>> {
+export async function fetchAdminUsersPage(params: {
+  page: number;
+  pageSize: number;
+}): Promise<PaginatedResult<ManagedUser>> {
   const qs = new URLSearchParams({
     page: String(params.page),
     pageSize: String(params.pageSize),
   });
-  const res = await fetch(`/api/admin/users?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/users?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
-  return parseJsonOrThrow(res, '加载分页用户列表失败');
+  return parseJsonOrThrow(res, '加载分页成员列表失败');
 }
 
-export async function fetchAdminSchedulerLogsPage(
-  token: string,
-  params: { page: number; pageSize: number },
-): Promise<PaginatedResult<FetchRunLog>> {
+export async function fetchAdminSchedulerLogsPage(params: {
+  page: number;
+  pageSize: number;
+}): Promise<PaginatedResult<FetchRunLog>> {
   const qs = new URLSearchParams({
     page: String(params.page),
     pageSize: String(params.pageSize),
   });
-  const res = await fetch(`/api/admin/scheduler/logs?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/scheduler/logs?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载分页抓取日志失败');
 }
 
-export async function fetchAdminTrafficLogsPage(
-  token: string,
-  params: { page: number; pageSize: number },
-): Promise<PaginatedResult<TrafficLogItem>> {
+export async function fetchAdminTrafficLogsPage(params: {
+  page: number;
+  pageSize: number;
+}): Promise<PaginatedResult<TrafficLogItem>> {
   const qs = new URLSearchParams({
     page: String(params.page),
     pageSize: String(params.pageSize),
   });
-  const res = await fetch(`/api/admin/traffic/logs?${qs.toString()}`, {
-    headers: authHeaders(token),
+  const res = await fetch(buildApiUrl(`/api/admin/traffic/logs?${qs.toString()}`), {
+    headers: await buildAuthHeaders({ includeJsonContentType: false }),
   });
   return parseJsonOrThrow(res, '加载分页流量日志失败');
 }

@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local Cloudflare Worker testing. NEVER commit .dev.vars!
+ALLOW_LOCAL_TEST_KEY=true
+LOCAL_DEV_TEST_KEY=replace-with-at-least-16-chars-random-local-key
+GEMINI_API_KEY=

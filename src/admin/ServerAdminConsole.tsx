@@ -78,14 +78,24 @@ import {
   fetchAdminTrafficLogsPage,
   fetchAdminUsersPage,
   fetchArticleFullText,
-  loginAdminPasscode,
   logoutAdminSession,
-  setupAdminPasscode,
+  verifyAdminAuth,
   summarizeViaCloudGemini,
   updateServerRecommenderConfig,
   type AdminAuthStatus,
 } from '../lib/serverApi';
 import { formatBytes } from '../client/offlineCacheStore';
+import {
+  clearLocalTestKey,
+  getApiBaseUrl,
+  getLocalTestKey,
+  isLocalBackendUrl,
+  resetApiBaseUrl,
+  setApiBaseUrl,
+  setLocalTestKey,
+} from '../lib/apiConfig';
+import { auth, signInWithEmailPassword, signInWithGoogle, signOutUser } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { RecommendationLab } from '../components/RecommendationLab';
 import { PaginationBar } from '../components/PaginationBar';
 
@@ -128,19 +138,25 @@ const TRAFFIC_CATEGORY_LABELS: Record<TrafficCategory, string> = {
 };
 
 interface Props {
-  adminToken: string | null;
-  onAdminTokenChange: (token: string | null) => void;
-  onReturnToClient: () => void;
+  adminToken?: string | null;
+  onAdminTokenChange?: (token: string | null) => void;
+  onReturnToClient?: () => void;
 }
 
 export const ServerAdminConsole: React.FC<Props> = ({
-  adminToken,
   onAdminTokenChange,
   onReturnToClient,
 }) => {
+  const [serverUrlInput, setServerUrlInput] = useState<string>(() => getApiBaseUrl());
+  const [localKeyInput, setLocalKeyInput] = useState<string>(() => getLocalTestKey());
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showEmailForm, setShowEmailForm] = useState(false);
+  const [showLocalKeyPanel, setShowLocalKeyPanel] = useState(() => Boolean(getLocalTestKey()) || isLocalBackendUrl());
+  const [sessionActive, setSessionActive] = useState(false);
+  const adminToken = sessionActive ? 'firebase-session' : null;
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
@@ -264,7 +280,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     async (token: string, uid: string, page: number, pageSize: number) => {
       setRankedLoading(true);
       try {
-        const res = await fetchAdminRankedPage(token, { userId: uid, page, pageSize });
+        const res = await fetchAdminRankedPage({ userId: uid, page, pageSize });
         setRankedArticles(res.items);
         setRankedPage(res.page);
         setRankedTotal(res.total);
@@ -288,7 +304,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     ) => {
       setArticlesLoading(true);
       try {
-        const res = await fetchAdminArticlesPage(token, {
+        const res = await fetchAdminArticlesPage({
           page,
           pageSize,
           search: search || undefined,
@@ -310,7 +326,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const loadSubsPage = useCallback(async (token: string, page: number, pageSize: number) => {
     setSubsLoading(true);
     try {
-      const res = await fetchAdminSubscriptionsPage(token, { page, pageSize });
+      const res = await fetchAdminSubscriptionsPage({ page, pageSize });
       setSubscriptions(res.items);
       setSubsPage(res.page);
       setSubsTotal(res.total);
@@ -325,7 +341,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const loadUsersPage = useCallback(async (token: string, page: number, pageSize: number) => {
     setUsersLoading(true);
     try {
-      const res = await fetchAdminUsersPage(token, { page, pageSize });
+      const res = await fetchAdminUsersPage({ page, pageSize });
       setPaginatedUsers(res.items);
       setUsersPage(res.page);
       setUsersTotal(res.total);
@@ -341,7 +357,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     async (token: string, page: number, pageSize: number) => {
       setSchedulerLogsLoading(true);
       try {
-        const res = await fetchAdminSchedulerLogsPage(token, { page, pageSize });
+        const res = await fetchAdminSchedulerLogsPage({ page, pageSize });
         setSchedulerLogs(res.items);
         setSchedulerLogsPage(res.page);
         setSchedulerLogsTotal(res.total);
@@ -359,7 +375,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     async (token: string, page: number, pageSize: number) => {
       setTrafficLogsLoading(true);
       try {
-        const res = await fetchAdminTrafficLogsPage(token, { page, pageSize });
+        const res = await fetchAdminTrafficLogsPage({ page, pageSize });
         setTrafficLogs(res.items);
         setTrafficLogsPage(res.page);
         setTrafficLogsTotal(res.total);
@@ -378,7 +394,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
       setLoadingData(true);
       try {
         const uid = userIdOverride ?? targetUserId;
-        const data = await fetchAdminOverview(token, uid);
+        const data = await fetchAdminOverview(uid);
         setTargetUserId(data.targetUserId);
         setRecommenderParams(data.recommenderParams);
         setRankedArticles(data.rankedArticles);
@@ -427,7 +443,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
       } catch (err) {
         const msg = err instanceof Error ? err.message : '加载管理台失败';
         if (msg.includes('未登录') || msg.includes('过期')) {
-          onAdminTokenChange(null);
+          setSessionActive(false); onAdminTokenChange?.(null);
         }
         setAuthError(msg);
       } finally {
@@ -527,59 +543,150 @@ export const ServerAdminConsole: React.FC<Props> = ({
     loadTrafficLogsPage,
   ]);
 
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
-      setCheckingAuth(true);
-      try {
-        const status = await fetchAdminAuthStatus(adminToken ?? undefined);
-        if (!mounted) return;
-        setAuthStatus(status);
-        if (status.authenticated && adminToken) {
-          await loadOverview(adminToken);
-        }
-      } catch {
-        if (mounted) {
-          setAuthError('无法连接服务端认证接口。');
-        }
-      } finally {
-        if (mounted) setCheckingAuth(false);
+  const refreshAuthAndOverview = useCallback(async () => {
+    setCheckingAuth(true);
+    setAuthError(null);
+    try {
+      const status = await fetchAdminAuthStatus();
+      setAuthStatus(status);
+      if (status.localTestKeyEnabled) {
+        setShowLocalKeyPanel(true);
       }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [adminToken, loadOverview]);
+      if (status.authenticated) {
+        setSessionActive(true);
+        onAdminTokenChange?.('firebase-session');
+        await loadOverview('firebase-session');
+      } else {
+        setSessionActive(false);
+        onAdminTokenChange?.(null);
+      }
+    } catch (err) {
+      setSessionActive(false);
+      onAdminTokenChange?.(null);
+      setAuthError(
+        err instanceof Error
+          ? `无法连接后端服务（${getApiBaseUrl()}）：${err.message}`
+          : `无法连接后端服务（${getApiBaseUrl()}）`,
+      );
+    } finally {
+      setCheckingAuth(false);
+    }
+  }, [loadOverview, onAdminTokenChange]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, () => {
+      void refreshAuthAndOverview();
+    });
+    return () => unsub();
+  }, [refreshAuthAndOverview]);
+
+  const handleSaveServerUrl = async () => {
+    setAuthError(null);
+    try {
+      const next = setApiBaseUrl(serverUrlInput);
+      setServerUrlInput(next);
+      setShowLocalKeyPanel(Boolean(getLocalTestKey()) || isLocalBackendUrl(next));
+      await refreshAuthAndOverview();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '服务端地址格式无效。');
+    }
+  };
+
+  const handleResetServerUrl = async () => {
+    const next = resetApiBaseUrl();
+    setServerUrlInput(next);
+    setShowLocalKeyPanel(Boolean(getLocalTestKey()) || isLocalBackendUrl(next));
+    await refreshAuthAndOverview();
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      const user = await signInWithGoogle();
+      const idToken = await user.getIdToken(true);
+      const res = await verifyAdminAuth({ idToken });
+      clearLocalTestKey();
+      setLocalKeyInput('');
+      setAuthStatus((prev) => ({
+        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
+        authenticated: true,
+        user: res.user,
+      }));
+      setSessionActive(true);
+      onAdminTokenChange?.('firebase-session');
+      await loadOverview('firebase-session', targetUserId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google / Firebase 登录失败。';
+      if (msg.includes('unauthorized-domain')) {
+        setAuthError(
+          `当前域名（${window.location.hostname}）尚未加入 Firebase Authentication Authorized Domains，请先在 Firebase Console 添加该域名，或使用邮箱密码/本地测试密钥登录。`,
+        );
+      } else {
+        setAuthError(msg);
+      }
+    } finally {
+      setSubmittingAuth(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setSubmittingAuth(true);
     try {
-      const res = authStatus?.needsSetup
-        ? await setupAdminPasscode(passcode)
-        : await loginAdminPasscode(passcode);
-      setPasscode('');
-      onAdminTokenChange(res.token);
-      setAuthStatus({
-        configured: true,
-        needsSetup: false,
-        source: authStatus?.needsSetup ? 'first-run-claim' : authStatus?.source ?? 'env',
+      const user = await signInWithEmailPassword(emailInput, passwordInput);
+      const idToken = await user.getIdToken(true);
+      const res = await verifyAdminAuth({ idToken });
+      clearLocalTestKey();
+      setLocalKeyInput('');
+      setPasswordInput('');
+      setAuthStatus((prev) => ({
+        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
         authenticated: true,
-      });
-      await loadOverview(res.token, targetUserId);
+        user: res.user,
+      }));
+      setSessionActive(true);
+      onAdminTokenChange?.('firebase-session');
+      await loadOverview('firebase-session', targetUserId);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '验证失败，请检查口令。');
+      setAuthError(err instanceof Error ? err.message : '邮箱登录验证失败。');
+    } finally {
+      setSubmittingAuth(false);
+    }
+  };
+
+  const handleLocalKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      const key = localKeyInput.trim();
+      const res = await verifyAdminAuth({ localTestKey: key });
+      setLocalTestKey(key);
+      setAuthStatus((prev) => ({
+        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
+        authenticated: true,
+        user: res.user,
+      }));
+      setSessionActive(true);
+      onAdminTokenChange?.('firebase-session');
+      await loadOverview('firebase-session', targetUserId);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '本地测试通信密钥验证失败。');
     } finally {
       setSubmittingAuth(false);
     }
   };
 
   const handleLogout = async () => {
-    if (adminToken) {
-      await logoutAdminSession(adminToken);
-    }
-    onAdminTokenChange(null);
+    await logoutAdminSession().catch(() => undefined);
+    clearLocalTestKey();
+    setLocalKeyInput('');
+    await signOutUser().catch(() => undefined);
+    setSessionActive(false);
+    onAdminTokenChange?.(null);
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : prev));
   };
 
   const handleSwitchTargetUser = async (nextUserId: string) => {
@@ -596,7 +703,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRecommenderParams(next);
     try {
-      const res = await updateServerRecommenderConfig(adminToken, next, targetUserId);
+      const res = await updateServerRecommenderConfig(next, targetUserId);
       setRecommenderParams(res.recommenderParams);
       setRankedPage(1);
       await loadRankedPage(adminToken, targetUserId, 1, rankedPageSize);
@@ -608,7 +715,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const handleClearEvents = async () => {
     if (!adminToken) return;
     try {
-      const res = await clearServerReadingEvents(adminToken, targetUserId);
+      const res = await clearServerReadingEvents(targetUserId);
       setReadingEvents(res.readingEvents);
       setRankedPage(1);
       await loadRankedPage(adminToken, targetUserId, 1, rankedPageSize);
@@ -623,7 +730,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken || !schedulerConfig) return;
     setSavingScheduler(true);
     try {
-      const res = await adminUpdateSchedulerConfig(adminToken, {
+      const res = await adminUpdateSchedulerConfig({
         enabled: schedulerConfig.enabled,
         intervalMinutes: schedulerConfig.intervalMinutes,
         fetchFullContent: schedulerConfig.fetchFullContent,
@@ -646,7 +753,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRunningScheduler(true);
     try {
-      const res = await adminRunSchedulerNow(adminToken);
+      const res = await adminRunSchedulerNow();
       setSchedulerConfig(res.schedulerConfig);
       setSchedulerLogsPage(1);
       await loadSchedulerLogsPage(adminToken, 1, schedulerLogsPageSize);
@@ -666,7 +773,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     const nextVal = field === 'published' ? article.published === false : !article.featured;
     try {
-      const res = await adminPatchArticle(adminToken, article.id, { [field]: nextVal });
+      const res = await adminPatchArticle(article.id, { [field]: nextVal });
       setArticles((prev) =>
         prev.map((a) =>
           a.id === article.id
@@ -733,7 +840,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const handleDeleteArticle = async (articleId: string) => {
     if (!adminToken) return;
     try {
-      await adminDeleteArticle(adminToken, articleId);
+      await adminDeleteArticle(articleId);
       await loadArticlesPage(
         adminToken,
         articlesPage,
@@ -806,7 +913,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRefreshingSubId(sub.id);
     try {
-      const res = await adminRefreshSubscription(adminToken, sub.id, regenerateRecipe);
+      const res = await adminRefreshSubscription(sub.id, regenerateRecipe);
       setSubscriptions((prev) => prev.map((s) => (s.id === sub.id ? res.subscription : s)));
       setArticles(res.articles);
       showToast(res.statusMessage);
@@ -820,7 +927,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const handleToggleSubEnabled = async (sub: SubscriptionSource) => {
     if (!adminToken) return;
     try {
-      const res = await adminPatchSubscription(adminToken, sub.id, { enabled: !sub.enabled });
+      const res = await adminPatchSubscription(sub.id, { enabled: !sub.enabled });
       setSubscriptions((prev) => prev.map((s) => (s.id === sub.id ? res.subscription : s)));
       showToast(res.subscription.enabled ? '已恢复该订阅源' : '已暂停该订阅源');
     } catch (err) {
@@ -831,7 +938,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const handleDeleteSub = async (subId: string) => {
     if (!adminToken) return;
     try {
-      await adminDeleteSubscription(adminToken, subId);
+      await adminDeleteSubscription(subId);
       await loadSubsPage(adminToken, subsPage, subsPageSize);
       showToast('已删除订阅源');
     } catch (err) {
@@ -844,7 +951,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setCreatingUser(true);
     try {
-      const res = await adminCreateUser(adminToken, {
+      const res = await adminCreateUser({
         displayName: newUserName.trim(),
         email: newUserEmail.trim(),
         role: newUserRole,
@@ -868,7 +975,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   ) => {
     if (!adminToken) return;
     try {
-      const res = await adminPatchUser(adminToken, userId, patch);
+      const res = await adminPatchUser(userId, patch);
       setUsers(res.users);
       await loadUsersPage(adminToken, usersPage, usersPageSize);
       showToast('用户权限/状态已更新');
@@ -880,7 +987,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const handleDeleteUser = async (userId: string) => {
     if (!adminToken) return;
     try {
-      const res = await adminDeleteUser(adminToken, userId);
+      const res = await adminDeleteUser(userId);
       setUsers(res.users);
       await loadUsersPage(adminToken, 1, usersPageSize);
       if (targetUserId === userId) {
@@ -897,7 +1004,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken || !cloudConfig) return;
     setSavingCloud(true);
     try {
-      const res = await adminUpdateCloudConfig(adminToken, {
+      const res = await adminUpdateCloudConfig({
         defaultSummaryModel: cloudConfig.defaultSummaryModel,
         defaultChatModel: cloudConfig.defaultChatModel,
         dailyCloudQuotaPerUser: cloudConfig.dailyCloudQuotaPerUser,
@@ -917,7 +1024,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken || !lifecycleConfig) return;
     setSavingLifecycle(true);
     try {
-      const res = await adminUpdateLifecycleConfig(adminToken, {
+      const res = await adminUpdateLifecycleConfig({
         retentionDays: lifecycleConfig.retentionDays,
         compressAfterDays: lifecycleConfig.compressAfterDays,
         maxArticles: lifecycleConfig.maxArticles,
@@ -939,7 +1046,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRunningLifecycle(true);
     try {
-      const res = await adminRunLifecycleNow(adminToken);
+      const res = await adminRunLifecycleNow();
       setLifecycleConfig(res.config);
       setStorageStats(res.stats);
       setArticles(res.articles);
@@ -957,7 +1064,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRefreshingTraffic(true);
     try {
-      const res = await adminFetchTraffic(adminToken);
+      const res = await adminFetchTraffic();
       setTrafficOverview(res.trafficOverview);
       await loadTrafficLogsPage(adminToken, 1, trafficLogsPageSize);
     } catch (err) {
@@ -971,7 +1078,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
     if (!adminToken) return;
     setRefreshingTraffic(true);
     try {
-      const res = await adminResetTraffic(adminToken);
+      const res = await adminResetTraffic();
       setTrafficOverview(res.trafficOverview);
       await loadTrafficLogsPage(adminToken, 1, trafficLogsPageSize);
       showToast('出入站流量计数器已重置');
@@ -1004,72 +1111,170 @@ export const ServerAdminConsole: React.FC<Props> = ({
   if (!adminToken || !authStatus?.authenticated) {
     return (
       <div className="min-h-screen bg-[#F8F9FA] text-slate-900 flex flex-col items-center justify-center p-6">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-7 space-y-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-7 space-y-5 shadow-sm">
           <div className="space-y-2">
-            <button
-              type="button"
-              onClick={onReturnToClient}
-              className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-900"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>返回 Android 阅读客户端</span>
-            </button>
-            <div className="flex items-center gap-2.5 pt-2">
+            {onReturnToClient && (
+              <button
+                type="button"
+                onClick={onReturnToClient}
+                className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-900"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>返回阅读客户端</span>
+              </button>
+            )}
+            <div className="flex items-center gap-2.5 pt-1">
               <div className="w-9 h-9 rounded-xl bg-[#1D4ED8] text-white flex items-center justify-center">
-                <Lock className="w-4 h-4" />
+                <ShieldCheck className="w-4 h-4" />
               </div>
               <div>
                 <h1 className="text-lg font-semibold text-slate-900">
                   墨流服务端 Web 管理面板
                 </h1>
                 <p className="text-xs text-slate-500">
-                  按用户推荐引擎 · 定时增量抓取 · AI 动态脚本 · 云端 API 路由
+                  Firebase 白名单鉴权 · 独立部署控制中心
                 </p>
               </div>
             </div>
           </div>
 
-          <form onSubmit={handleAuthSubmit} className="space-y-4">
-            <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 text-xs text-slate-600 leading-relaxed">
-              {authStatus?.needsSetup
-                ? '首次访问服务端控制台：请设置一个至少 8 位的管理员口令（口令将通过 scrypt 哈希保护，生产部署可通过环境变量 ADMIN_PASSCODE 预先配置）。'
-                : '请输入管理员口令以获取服务端 Bearer 会话令牌（仅保存在当前会话内存，不写入浏览器本地存储）。'}
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="admin-passcode-input" className="text-xs font-medium text-slate-700 block">
-                {authStatus?.needsSetup ? '设置管理员口令（至少 8 位）' : '管理员口令'}
-              </label>
+          <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2 text-xs">
+            <label htmlFor="admin-server-url" className="font-medium text-slate-700 block">
+              后端 API 地址
+            </label>
+            <div className="flex gap-2">
               <input
-                id="admin-passcode-input"
-                type="password"
-                required
-                minLength={authStatus?.needsSetup ? 8 : 1}
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                placeholder="输入管理口令..."
-                className="w-full h-11 px-3.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/25 focus:border-[#1D4ED8]"
+                id="admin-server-url"
+                type="url"
+                value={serverUrlInput}
+                onChange={(e) => setServerUrlInput(e.target.value)}
+                placeholder="https://foliostream-api.tesssuunmao.workers.dev"
+                className="flex-1 h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-[11px] focus:outline-none focus:border-[#1D4ED8]"
               />
+              <button
+                type="button"
+                onClick={() => void handleSaveServerUrl()}
+                className="px-3 h-9 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium whitespace-nowrap"
+              >
+                连接
+              </button>
             </div>
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <button
+                type="button"
+                onClick={() => {
+                  setServerUrlInput('http://127.0.0.1:3000');
+                  setApiBaseUrl('http://127.0.0.1:3000');
+                  setShowLocalKeyPanel(true);
+                  void refreshAuthAndOverview();
+                }}
+                className="hover:text-[#1D4ED8]"
+              >
+                切换本地测试 (127.0.0.1:3000)
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetServerUrl()}
+                className="hover:text-[#1D4ED8]"
+              >
+                恢复云端默认
+              </button>
+            </div>
+          </div>
 
-            {authError && (
-              <p role="alert" className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5">
-                {authError}
-              </p>
-            )}
+          <div className="space-y-3">
+            <div className="text-xs text-slate-600 leading-relaxed">
+              仅已在服务端授权的 Firebase 成员账号可登录（默认管理员：<span className="font-mono text-slate-900">gansxxzhgo@gmail.com</span>）。
+            </div>
 
             <button
-              type="submit"
+              type="button"
               disabled={submittingAuth}
-              className="w-full h-11 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-sm font-medium text-white transition-colors disabled:opacity-50"
+              onClick={() => void handleGoogleSignIn()}
+              className="w-full h-11 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-sm font-medium text-white transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
             >
-              {submittingAuth
-                ? '验证中...'
-                : authStatus?.needsSetup
-                  ? '初始化口令并进入管理台'
-                  : '登录服务端管理台'}
+              <Lock className="w-4 h-4" />
+              <span>{submittingAuth ? '正在验证...' : '使用 Google / Firebase 账号登录'}</span>
             </button>
-          </form>
+
+            <button
+              type="button"
+              onClick={() => setShowEmailForm((v) => !v)}
+              className="w-full h-9 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+            >
+              {showEmailForm ? '收起邮箱密码登录' : '使用 Firebase 邮箱密码登录'}
+            </button>
+
+            {showEmailForm && (
+              <form onSubmit={handleEmailSignIn} className="space-y-2.5 pt-1">
+                <input
+                  type="email"
+                  required
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="已授权的 Firebase 邮箱"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
+                />
+                <input
+                  type="password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="密码"
+                  className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingAuth}
+                  className="w-full h-10 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-white disabled:opacity-50"
+                >
+                  邮箱登录并验证权限
+                </button>
+              </form>
+            )}
+
+            <div className="pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowLocalKeyPanel((v) => !v)}
+                className="text-[11px] text-slate-500 hover:text-slate-800 flex items-center gap-1"
+              >
+                <KeyRound className="w-3 h-3" />
+                <span>
+                  {showLocalKeyPanel ? '隐藏本地测试通信密钥登录' : '本地开发测试：使用临时通信密钥绕过登录'}
+                </span>
+              </button>
+              {showLocalKeyPanel && (
+                <form onSubmit={handleLocalKeySubmit} className="mt-2.5 space-y-2">
+                  <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                    仅在本地后端开启 ALLOW_LOCAL_TEST_KEY=true 时可用；生产环境已强制禁用。
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={localKeyInput}
+                      onChange={(e) => setLocalKeyInput(e.target.value)}
+                      placeholder="粘贴 .env 中的 LOCAL_DEV_TEST_KEY"
+                      className="flex-1 h-9 px-3 rounded-lg border border-slate-300 font-mono text-[11px] focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={submittingAuth || !localKeyInput.trim()}
+                      className="px-3 h-9 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      密钥验证
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+
+          {authError && (
+            <p role="alert" className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5 leading-relaxed">
+              {authError}
+            </p>
+          )}
         </div>
       </div>
     );
@@ -1199,14 +1404,22 @@ export const ServerAdminConsole: React.FC<Props> = ({
       </nav>
 
       <div className="p-3 border-t border-slate-200 space-y-2 shrink-0 bg-slate-50/50">
-        <button
-          type="button"
-          onClick={onReturnToClient}
-          className="w-full inline-flex items-center justify-center gap-2 h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-white transition-colors whitespace-nowrap"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>切换 Android 客户端</span>
-        </button>
+        <div className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] space-y-0.5">
+          <div className="font-medium text-slate-800 truncate">{authStatus?.user?.email || 'gansxxzhgo@gmail.com'}</div>
+          <div className="text-[10px] font-mono text-slate-500 truncate">
+            {authStatus?.user?.role || 'admin'} · {authStatus?.user?.authMethod === 'local-test-key' ? '本地密钥' : 'Firebase'}
+          </div>
+        </div>
+        {onReturnToClient && (
+          <button
+            type="button"
+            onClick={onReturnToClient}
+            className="w-full inline-flex items-center justify-center gap-2 h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-white transition-colors whitespace-nowrap"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>返回阅读客户端</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => void handleLogout()}

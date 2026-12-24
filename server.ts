@@ -16,7 +16,16 @@ import {
   resolveSocialOrVideoFeedUrl,
 } from './src/lib/feedParser.ts';
 import { DEFAULT_ADMIN_USER_ID, paginateList, ServerAdminStore } from './server/adminStore.ts';
+import {
+  authenticateRequest,
+  getFirebaseAuthEnvFromProcess,
+  isLocalTestKeyEnabled,
+  verifyFirebaseIdToken,
+  verifyLocalTestKey,
+  type VerifiedIdentity,
+} from './server/firebaseAuth.ts';
 import { classifyApiTrafficCategory, ServerTrafficTracker } from './server/trafficTracker.ts';
+import type { ManagedUser } from './src/types.ts';
 import type {
   Article,
   ArticleTranslation,
@@ -248,19 +257,124 @@ function extractBearerToken(req: Request): string | undefined {
 }
 
 function extractRequestUserId(req: Request): string {
+  const authed = (req as Request & { authMember?: ManagedUser }).authMember;
+  if (authed) {
+    // Allow admin/editor to inspect another user's profile explicitly when passed in query/body
+    if (authed.role === 'admin' || authed.role === 'editor') {
+      const fromQuery = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+      const fromBody = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+      if (fromQuery) return fromQuery;
+      if (fromBody) return fromBody;
+    }
+    return authed.id;
+  }
   const fromHeader = typeof req.headers['x-user-id'] === 'string' ? req.headers['x-user-id'] : '';
   const fromQuery = typeof req.query.userId === 'string' ? req.query.userId : '';
   const fromBody = typeof req.body?.userId === 'string' ? req.body.userId : '';
   return (fromHeader || fromQuery || fromBody || DEFAULT_ADMIN_USER_ID).trim();
 }
 
+type AuthenticatedRequest = Request & {
+  authIdentity?: VerifiedIdentity;
+  authMember?: ManagedUser;
+};
+
+async function resolveAuthenticatedMember(req: Request): Promise<
+  | { ok: true; identity: VerifiedIdentity; member: ManagedUser }
+  | { ok: false; status: 401 | 403; error: string }
+> {
+  const authEnv = getFirebaseAuthEnvFromProcess();
+  const localTestKey =
+    typeof req.headers['x-local-test-key'] === 'string' ? req.headers['x-local-test-key'] : undefined;
+  const authorization =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+
+  let identity: VerifiedIdentity | null = null;
+  try {
+    identity = await authenticateRequest({ authorization, localTestKey }, authEnv);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 401,
+      error: err instanceof Error ? err.message : '身份令牌校验失败，请重新登录。',
+    };
+  }
+
+  if (!identity) {
+    return {
+      ok: false,
+      status: 401,
+      error: '请先使用已授权的 Firebase 账号登录。',
+    };
+  }
+
+  const member = adminStore.findActiveMemberByEmail(identity.email);
+  if (!member) {
+    return {
+      ok: false,
+      status: 403,
+      error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+    };
+  }
+
+  return { ok: true, identity, member };
+}
+
+function requireMemberAuth(req: Request, res: Response, next: NextFunction): void {
+  void resolveAuthenticatedMember(req).then((result) => {
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    (req as AuthenticatedRequest).authIdentity = result.identity;
+    (req as AuthenticatedRequest).authMember = result.member;
+    next();
+  });
+}
+
 function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  if (!adminStore.verifySessionToken(token)) {
-    res.status(401).json({ error: '管理员未登录或会话已过期，请重新验证身份。' });
+  void resolveAuthenticatedMember(req).then((result) => {
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    if (result.member.role !== 'admin' && result.member.role !== 'editor') {
+      res.status(403).json({
+        error: `当前账号（${result.member.email}）角色为 ${result.member.role}，无权访问服务端管理面板。`,
+      });
+      return;
+    }
+    (req as AuthenticatedRequest).authIdentity = result.identity;
+    (req as AuthenticatedRequest).authMember = result.member;
+    next();
+  });
+}
+
+function requireOwnerAdminRole(req: Request, res: Response, next: NextFunction): void {
+  const authed = (req as AuthenticatedRequest).authMember;
+  if (!authed || authed.role !== 'admin') {
+    res.status(403).json({ error: '仅系统管理员（admin）可执行此操作。' });
     return;
   }
   next();
+}
+
+function getAllowedOrigins(): Set<string> {
+  const raw = process.env.ALLOWED_ORIGINS || '';
+  const origins = raw
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (origins.length === 0) {
+    return new Set([
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      'https://appassets.androidplatform.net',
+    ]);
+  }
+  return new Set(origins);
 }
 
 async function runGeminiSummarization(input: {
@@ -795,6 +909,48 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '12mb' }));
 
+  // Explicit CORS allowlist + Security headers
+  const allowedOrigins = getAllowedOrigins();
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,Authorization,X-User-Id,X-Local-Test-Key',
+      );
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  // Require Firebase Allowlist (or local test key) for all protected /api routes
+  app.use('/api', (req, res, next) => {
+    const pathname = req.originalUrl.split('?')[0];
+    if (
+      pathname === '/api/health' ||
+      pathname === '/api/admin/auth/status' ||
+      pathname === '/api/admin/auth/verify' ||
+      pathname === '/api/admin/auth/logout'
+    ) {
+      next();
+      return;
+    }
+    if (pathname.startsWith('/api/admin/')) {
+      next();
+      return;
+    }
+    requireMemberAuth(req, res, next);
+  });
+
   // Real Inbound / Per-User Outbound API Traffic Accounting Middleware
   app.use('/api', (req, res, next) => {
     const pathname = req.originalUrl.split('?')[0];
@@ -855,9 +1011,13 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     const cloudCfg = adminStore.getCloudAIConfig();
     const scheduler = adminStore.getSchedulerConfig();
+    const authEnv = getFirebaseAuthEnvFromProcess();
     res.json({
       ok: true,
       architecture: 'client-server-decoupled',
+      authMode: 'firebase-allowlist',
+      firebaseProjectId: authEnv.firebaseProjectId,
+      localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
       geminiConfigured: cloudCfg.apiKeyConfigured,
       schedulerEnabled: scheduler.enabled,
     });
@@ -960,15 +1120,28 @@ async function startServer() {
   });
 
   app.post('/api/client/user/sync', (req, res) => {
-    const id = typeof req.body?.id === 'string' ? req.body.id : '';
-    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName : '客户端读者';
-    const email = typeof req.body?.email === 'string' ? req.body.email : '';
-    if (!id && !email) {
-      res.status(400).json({ error: '缺少用户标识。' });
+    const authed = (req as AuthenticatedRequest).authIdentity;
+    const member = (req as AuthenticatedRequest).authMember;
+    if (!authed || !member) {
+      res.status(401).json({ error: '未验证身份。' });
       return;
     }
-    const user = adminStore.syncClientUser({ id: id || email, displayName, email });
-    res.json({ user });
+    const displayName =
+      typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+        ? req.body.displayName.trim()
+        : authed.displayName || member.displayName;
+    const synced = adminStore.syncAuthenticatedFirebaseUser({
+      uid: authed.uid,
+      displayName,
+      email: authed.email,
+    });
+    if (!synced) {
+      res.status(403).json({
+        error: `该 Firebase 账号（${authed.email}）尚未加入服务端可访问成员列表。`,
+      });
+      return;
+    }
+    res.json({ user: synced });
   });
 
   app.get('/api/client/feed', (req, res) => {
@@ -1657,39 +1830,107 @@ async function startServer() {
   });
 
   // =========================================================================
-  // DECOUPLED SERVER WEB ADMIN PANEL APIs (Protected by Bearer Admin Auth)
+  // DECOUPLED SERVER WEB ADMIN PANEL APIs (Protected by Firebase Allowlist)
   // =========================================================================
 
-  app.get('/api/admin/auth/status', (req, res) => {
-    const token = extractBearerToken(req);
+  app.get('/api/admin/auth/status', async (req, res) => {
+    const authEnv = getFirebaseAuthEnvFromProcess();
+    const result = await resolveAuthenticatedMember(req);
+    const hasAdminRole = result.ok && (result.member.role === 'admin' || result.member.role === 'editor');
     res.json({
-      ...adminStore.getAuthStatus(),
-      authenticated: adminStore.verifySessionToken(token),
+      authMode: 'firebase-allowlist',
+      firebaseProjectId: authEnv.firebaseProjectId,
+      localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
+      configured: true,
+      needsSetup: false,
+      source: 'firebase',
+      authenticated: hasAdminRole,
+      user: result.ok
+        ? {
+            id: result.member.id,
+            email: result.member.email,
+            displayName: result.member.displayName,
+            role: result.member.role,
+            authMethod: result.identity.authMethod,
+          }
+        : undefined,
     });
   });
 
-  app.post('/api/admin/auth/setup', (req, res) => {
+  app.post('/api/admin/auth/verify', async (req, res) => {
+    const authEnv = getFirebaseAuthEnvFromProcess();
+    const idToken =
+      typeof req.body?.idToken === 'string' && req.body.idToken.trim()
+        ? req.body.idToken.trim()
+        : extractBearerToken(req);
+    const localTestKey =
+      typeof req.body?.localTestKey === 'string' && req.body.localTestKey.trim()
+        ? req.body.localTestKey.trim()
+        : typeof req.headers['x-local-test-key'] === 'string'
+          ? req.headers['x-local-test-key'].trim()
+          : undefined;
+
+    let identity: VerifiedIdentity | null = null;
     try {
-      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-      const result = adminStore.claimFirstRunPasscode(passcode);
-      res.json(result);
+      if (localTestKey) {
+        identity = verifyLocalTestKey(localTestKey, authEnv);
+        if (!identity && !idToken) {
+          res.status(401).json({
+            error: isLocalTestKeyEnabled(authEnv)
+              ? '本地测试通信密钥不正确。'
+              : '服务端未启用本地测试通信密钥，请使用已授权的 Firebase 账号登录。',
+          });
+          return;
+        }
+      }
+      if (!identity && idToken) {
+        identity = await verifyFirebaseIdToken(idToken, authEnv);
+      }
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : '设置口令失败。' });
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Firebase 身份验证失败。',
+      });
+      return;
     }
+
+    if (!identity) {
+      res.status(401).json({ error: '请提供有效的 Firebase 登录凭证。' });
+      return;
+    }
+
+    const member = adminStore.findActiveMemberByEmail(identity.email);
+    if (!member) {
+      res.status(403).json({
+        error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+      });
+      return;
+    }
+    if (member.role !== 'admin' && member.role !== 'editor') {
+      res.status(403).json({
+        error: `当前账号（${member.email}）角色为 ${member.role}，无权访问服务端管理面板。`,
+      });
+      return;
+    }
+
+    adminStore.syncAuthenticatedFirebaseUser({
+      uid: identity.uid,
+      email: identity.email,
+      displayName: identity.displayName || member.displayName,
+    });
+
+    res.json({
+      authenticated: true,
+      user: {
+        id: member.id,
+        email: member.email,
+        displayName: member.displayName,
+        role: member.role,
+        authMethod: identity.authMethod,
+      },
+    });
   });
 
-  app.post('/api/admin/auth/login', (req, res) => {
-    try {
-      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-      const result = adminStore.loginAdmin(passcode);
-      res.json(result);
-    } catch (err) {
-      res.status(401).json({ error: err instanceof Error ? err.message : '认证失败。' });
-    }
-  });
-
-  app.post('/api/admin/auth/logout', (req, res) => {
-    adminStore.revokeSessionToken(extractBearerToken(req));
+  app.post('/api/admin/auth/logout', (_req, res) => {
     res.json({ ok: true });
   });
 
@@ -1923,8 +2164,8 @@ async function startServer() {
     res.json({ ok: true, subscriptions: adminStore.getSubscriptions() });
   });
 
-  // User Management
-  app.post('/api/admin/users', requireAdminAuth, (req, res) => {
+  // User Management (admin role only)
+  app.post('/api/admin/users', requireAdminAuth, requireOwnerAdminRole, (req, res) => {
     try {
       const user = adminStore.addUser({
         displayName: String(req.body?.displayName ?? ''),
@@ -1937,16 +2178,20 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/admin/users/:id', requireAdminAuth, (req, res) => {
-    const updated = adminStore.updateUser(req.params.id, req.body ?? {});
-    if (!updated) {
-      res.status(404).json({ error: '用户不存在。' });
-      return;
+  app.patch('/api/admin/users/:id', requireAdminAuth, requireOwnerAdminRole, (req, res) => {
+    try {
+      const updated = adminStore.updateUser(req.params.id, req.body ?? {});
+      if (!updated) {
+        res.status(404).json({ error: '用户不存在。' });
+        return;
+      }
+      res.json({ user: updated, users: adminStore.getUsers() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '更新用户失败。' });
     }
-    res.json({ user: updated, users: adminStore.getUsers() });
   });
 
-  app.delete('/api/admin/users/:id', requireAdminAuth, (req, res) => {
+  app.delete('/api/admin/users/:id', requireAdminAuth, requireOwnerAdminRole, (req, res) => {
     try {
       const ok = adminStore.deleteUser(req.params.id);
       if (!ok) {
@@ -1959,8 +2204,8 @@ async function startServer() {
     }
   });
 
-  // Cloud AI & API Key Routing Config
-  app.put('/api/admin/cloud-config', requireAdminAuth, (req, res) => {
+  // Cloud AI & API Key Routing Config (admin role only)
+  app.put('/api/admin/cloud-config', requireAdminAuth, requireOwnerAdminRole, (req, res) => {
     const updated = adminStore.updateCloudAIConfig(req.body ?? {});
     res.json({ cloudConfig: updated });
   });

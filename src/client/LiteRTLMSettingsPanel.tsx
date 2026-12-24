@@ -30,6 +30,16 @@ import {
   type LiteRTProbeStatus,
 } from './litertLmClient';
 import { OfflineCachePanel } from './OfflineCachePanel';
+import {
+  clearLocalTestKey,
+  getApiBaseUrl,
+  getLocalTestKey,
+  resetApiBaseUrl,
+  setApiBaseUrl,
+  setLocalTestKey,
+} from '../lib/apiConfig';
+import { checkBackendHealth } from '../lib/serverApi';
+import { signInWithEmailPassword } from '../lib/firebase';
 
 interface Props {
   theme: ClientThemeMode;
@@ -67,6 +77,56 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   const [probeStatus, setProbeStatus] = useState<LiteRTProbeStatus | null>(null);
   const [showAdvancedLiteRT, setShowAdvancedLiteRT] = useState(false);
   const [showKotlinGuide, setShowKotlinGuide] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
+  const [localTestKeyInput, setLocalTestKeyInput] = useState(() => getLocalTestKey());
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showEmailLogin, setShowEmailLogin] = useState(false);
+  const [showLocalKeyInput, setShowLocalKeyInput] = useState(() => Boolean(getLocalTestKey()));
+  const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
+  const [checkingBackend, setCheckingBackend] = useState(false);
+  const [emailLoginLoading, setEmailLoginLoading] = useState(false);
+
+  const handleSaveBackendUrl = async () => {
+    setCheckingBackend(true);
+    setBackendStatusMsg(null);
+    try {
+      const saved = setApiBaseUrl(serverUrlInput);
+      setServerUrlInput(saved);
+      const health = await checkBackendHealth();
+      setBackendStatusMsg(
+        health.ok
+          ? `已连接：${saved}（鉴权模式：${health.authMode || 'firebase-allowlist'}）`
+          : '服务返回异常状态',
+      );
+    } catch (err) {
+      setBackendStatusMsg(err instanceof Error ? err.message : '无法连接后端服务');
+    } finally {
+      setCheckingBackend(false);
+    }
+  };
+
+  const handleResetBackendUrl = async () => {
+    const def = resetApiBaseUrl();
+    setServerUrlInput(def);
+    setBackendStatusMsg(`已恢复默认云端地址：${def}`);
+  };
+
+  const handleEmailPasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailLoginLoading(true);
+    setBackendStatusMsg(null);
+    try {
+      await signInWithEmailPassword(emailInput, passwordInput);
+      setPasswordInput('');
+      setShowEmailLogin(false);
+      setBackendStatusMsg('Firebase 邮箱登录成功，正在同步推荐流...');
+    } catch (err) {
+      setBackendStatusMsg(err instanceof Error ? err.message : '邮箱登录失败');
+    } finally {
+      setEmailLoginLoading(false);
+    }
+  };
 
   const handleProbe = async () => {
     setProbing(true);
@@ -525,6 +585,131 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
                 <LogIn className="w-3.5 h-3.5" />
                 <span>{authLoading ? '登录中...' : 'Google 登录'}</span>
               </button>
+            )}
+          </div>
+
+          {/* Decoupled Backend API Connection & Local Test Key */}
+          <div className="p-4 sm:p-5 space-y-3">
+            <div className="space-y-1">
+              <h4 className={`text-sm font-semibold ${primaryText}`}>后端服务地址（已端云解耦）</h4>
+              <p className={`text-xs ${mutedText}`}>
+                默认连接 Cloudflare Workers 线上后端，也可切换至本地开发地址进行测试。
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="url"
+                value={serverUrlInput}
+                onChange={(e) => setServerUrlInput(e.target.value)}
+                placeholder="https://foliostream-api.tesssuunmao.workers.dev"
+                className={`flex-1 h-9 px-3 rounded-lg border text-xs font-mono ${subCardClass} ${primaryText}`}
+              />
+              <button
+                type="button"
+                disabled={checkingBackend}
+                onClick={() => void handleSaveBackendUrl()}
+                className="px-3.5 h-9 rounded-lg bg-[#FF5C00] hover:bg-[#E05100] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50"
+              >
+                {checkingBackend ? '检测中...' : '保存并检测'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetBackendUrl()}
+                className={`px-3 h-9 rounded-lg border text-xs whitespace-nowrap ${subCardClass} ${primaryText}`}
+              >
+                恢复默认
+              </button>
+            </div>
+
+            {!user && (
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowEmailLogin((v) => !v)}
+                  className={`text-xs underline underline-offset-2 ${mutedText}`}
+                >
+                  {showEmailLogin ? '收起 Firebase 邮箱密码登录' : 'Android WebView 无法弹窗？改用邮箱密码登录'}
+                </button>
+                {showEmailLogin && (
+                  <form onSubmit={handleEmailPasswordLogin} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="email"
+                      required
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="已授权 Firebase 邮箱"
+                      className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
+                    />
+                    <input
+                      type="password"
+                      required
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      placeholder="密码"
+                      className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={emailLoginLoading}
+                      className="h-9 rounded-lg bg-slate-900 text-white text-xs font-medium disabled:opacity-50"
+                    >
+                      {emailLoginLoading ? '登录中...' : '登录'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowLocalKeyInput((v) => !v)}
+                className={`text-xs underline underline-offset-2 ${mutedText}`}
+              >
+                {showLocalKeyInput ? '隐藏本地测试通信密钥' : '本地测试：配置临时通信密钥绕过登录'}
+              </button>
+              {showLocalKeyInput && (
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={localTestKeyInput}
+                    onChange={(e) => setLocalTestKeyInput(e.target.value)}
+                    placeholder="仅用于本地测试后端的 LOCAL_DEV_TEST_KEY"
+                    className={`flex-1 h-9 px-3 rounded-lg border text-xs font-mono ${subCardClass} ${primaryText}`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalTestKey(localTestKeyInput);
+                      setBackendStatusMsg(
+                        localTestKeyInput.trim()
+                          ? '已写入当前会话本地测试密钥（刷新页面重新连接生效）。'
+                          : '已清空本地测试密钥。',
+                      );
+                    }}
+                    className={`px-3 h-9 rounded-lg border text-xs whitespace-nowrap ${subCardClass} ${primaryText}`}
+                  >
+                    应用
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearLocalTestKey();
+                      setLocalTestKeyInput('');
+                      setBackendStatusMsg('已清除本地测试密钥。');
+                    }}
+                    className={`px-3 h-9 rounded-lg border text-xs whitespace-nowrap ${subCardClass} ${primaryText}`}
+                  >
+                    清除
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {backendStatusMsg && (
+              <p className={`text-xs rounded-lg px-3 py-2 border ${subCardClass} ${primaryText}`}>
+                {backendStatusMsg}
+              </p>
             )}
           </div>
 

@@ -1,0 +1,12 @@
+{
+  "name": "foliostream-admin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "cf deploy ./dist"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.7",
+    "wrangler": "^4.171.0"
+  }
+}

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AISummaryResult,
   Article,
@@ -81,13 +83,16 @@ export function paginateList<T>(
 }
 
 export const DEFAULT_ADMIN_USER_ID = 'usr-admin-1';
+export const DEFAULT_ADMIN_EMAIL = (process.env.ADMIN_OWNER_EMAIL || 'gansxxzhgo@gmail.com')
+  .trim()
+  .toLowerCase();
 
 // Real initial owner account only (no fake placeholder test accounts)
 const INITIAL_USERS: ManagedUser[] = [
   {
     id: DEFAULT_ADMIN_USER_ID,
     displayName: '系统管理员',
-    email: 'gansxxzhgo@gmail.com',
+    email: DEFAULT_ADMIN_EMAIL,
     role: 'admin',
     status: 'active',
     subscriptionsCount: SEED_SUBSCRIPTIONS.length,
@@ -97,24 +102,13 @@ const INITIAL_USERS: ManagedUser[] = [
   },
 ];
 
-function hashPasscode(
-  passcode: string,
-  salt = crypto.randomBytes(16).toString('hex'),
-): PasscodeRecord {
-  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
-  return { salt, hash: derived };
-}
-
-function verifyPasscodeHash(passcode: string, record: PasscodeRecord): boolean {
-  const derived = crypto.scryptSync(passcode, record.salt, 32);
-  const expected = Buffer.from(record.hash, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
 function normalizeUserId(raw?: string): string {
   const clean = (raw ?? '').trim().replace(/[^a-zA-Z0-9._@-]/g, '').slice(0, 80);
   return clean || DEFAULT_ADMIN_USER_ID;
+}
+
+export interface ServerAdminStoreOptions {
+  persistMembersPath?: string | null;
 }
 
 export class ServerAdminStore {
@@ -125,6 +119,7 @@ export class ServerAdminStore {
   private users: ManagedUser[];
   private userProfiles = new Map<string, UserProfileState>();
   private schedulerConfig: SchedulerConfig;
+  private persistMembersPath: string | null;
   private cloudPolicy: {
     defaultSummaryModel: GeminiSummaryModel;
     defaultChatModel: GeminiChatModel;
@@ -133,10 +128,11 @@ export class ServerAdminStore {
     enableCloudFallback: boolean;
   };
 
-  private claimedAdminHash: PasscodeRecord | null = null;
-  private activeSessions = new Map<string, { createdAt: number }>();
-
-  constructor() {
+  constructor(options: ServerAdminStoreOptions = {}) {
+    this.persistMembersPath =
+      options.persistMembersPath === undefined
+        ? path.resolve(process.cwd(), 'server', 'data', 'members.json')
+        : options.persistMembersPath;
     this.subscriptions = SEED_SUBSCRIPTIONS.map((s) => ({
       ...s,
       seenUrls: [],
@@ -151,7 +147,7 @@ export class ServerAdminStore {
     for (const art of this.articles) {
       this.compressArticleRecord(art);
     }
-    this.users = INITIAL_USERS.map((u) => ({ ...u }));
+    this.users = this.loadPersistedMembers();
 
     // Initialize default owner's isolated recommendation profile
     this.userProfiles.set(DEFAULT_ADMIN_USER_ID, {
@@ -180,6 +176,54 @@ export class ServerAdminStore {
       dailyCloudQuotaPerUser: 120,
       enableCloudFallback: true,
     };
+  }
+
+  private loadPersistedMembers(): ManagedUser[] {
+    const ownerEmail = DEFAULT_ADMIN_EMAIL;
+    const defaultOwner: ManagedUser = { ...INITIAL_USERS[0], email: ownerEmail };
+    if (!this.persistMembersPath) {
+      return [defaultOwner];
+    }
+    try {
+      if (!fs.existsSync(this.persistMembersPath)) {
+        return [defaultOwner];
+      }
+      const raw = fs.readFileSync(this.persistMembersPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [defaultOwner];
+      const loaded: ManagedUser[] = parsed
+        .filter((u): u is ManagedUser => Boolean(u && typeof u.email === 'string' && u.email.includes('@')))
+        .map((u) => ({
+          ...u,
+          email: u.email.trim().toLowerCase(),
+        }));
+      const hasOwner = loaded.some((u) => u.id === DEFAULT_ADMIN_USER_ID || u.email === ownerEmail);
+      if (!hasOwner) {
+        loaded.unshift(defaultOwner);
+      } else {
+        for (const u of loaded) {
+          if (u.email === ownerEmail || u.id === DEFAULT_ADMIN_USER_ID) {
+            u.id = DEFAULT_ADMIN_USER_ID;
+            u.email = ownerEmail;
+            u.role = 'admin';
+            u.status = 'active';
+          }
+        }
+      }
+      return loaded;
+    } catch {
+      return [defaultOwner];
+    }
+  }
+
+  private persistMembers(): void {
+    if (!this.persistMembersPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.persistMembersPath), { recursive: true });
+      fs.writeFileSync(this.persistMembersPath, JSON.stringify(this.users, null, 2), 'utf8');
+    } catch {
+      // Non-fatal in read-only environments
+    }
   }
 
   private ensureUserProfile(rawUserId?: string): { userId: string; profile: UserProfileState } {
@@ -211,80 +255,28 @@ export class ServerAdminStore {
     return { userId, profile };
   }
 
-  // ---------- Admin Authentication ----------
-  getAuthStatus(): { configured: boolean; needsSetup: boolean; source: 'env' | 'first-run-claim' | 'unset' } {
-    const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-    if (envPasscode.length > 0) {
-      return { configured: true, needsSetup: false, source: 'env' };
-    }
-    if (this.claimedAdminHash !== null) {
-      return { configured: true, needsSetup: false, source: 'first-run-claim' };
-    }
-    return { configured: false, needsSetup: true, source: 'unset' };
+  // ---------- Firebase Allowlist Authorization ----------
+  findMemberByEmail(email: string): ManagedUser | undefined {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) return undefined;
+    const found = this.users.find((u) => u.email.trim().toLowerCase() === cleanEmail);
+    return found ? { ...found } : undefined;
   }
 
-  claimFirstRunPasscode(passcode: string): { token: string; expiresAt: string } {
-    const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-    if (envPasscode.length > 0 || this.claimedAdminHash !== null) {
-      throw new Error('管理员口令已初始化，请直接登录。');
-    }
-    const trimmed = passcode.trim();
-    if (trimmed.length < 6 || trimmed.length > 128) {
-      throw new Error('请设置 6 至 128 位的管理员口令。');
-    }
-    this.claimedAdminHash = hashPasscode(trimmed);
-    return this.issueSessionToken();
+  findActiveMemberByEmail(email: string): ManagedUser | undefined {
+    const member = this.findMemberByEmail(email);
+    if (!member || member.status !== 'active') return undefined;
+    return member;
   }
 
-  loginAdmin(passcode: string): { token: string; expiresAt: string } {
-    const trimmed = passcode.trim();
-    if (!trimmed) {
-      throw new Error('请输入管理员口令。');
-    }
-
-    const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-    if (envPasscode.length > 0) {
-      const a = Buffer.from(trimmed);
-      const b = Buffer.from(envPasscode);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        throw new Error('管理员口令不正确。');
-      }
-      return this.issueSessionToken();
-    }
-
-    if (!this.claimedAdminHash) {
-      throw new Error('尚未初始化管理员口令，请先完成首次口令设置。');
-    }
-
-    if (!verifyPasscodeHash(trimmed, this.claimedAdminHash)) {
-      throw new Error('管理员口令不正确。');
-    }
-    return this.issueSessionToken();
+  canAccessAdmin(email: string): boolean {
+    const member = this.findActiveMemberByEmail(email);
+    return Boolean(member && (member.role === 'admin' || member.role === 'editor'));
   }
 
-  private issueSessionToken(): { token: string; expiresAt: string } {
-    const token = crypto.randomBytes(32).toString('hex');
-    const now = Date.now();
-    this.activeSessions.set(token, { createdAt: now });
-    return {
-      token,
-      expiresAt: new Date(now + 12 * 3600_000).toISOString(),
-    };
-  }
-
-  verifySessionToken(token: string | undefined): boolean {
-    if (!token) return false;
-    const session = this.activeSessions.get(token);
-    if (!session) return false;
-    if (Date.now() - session.createdAt > 12 * 3600_000) {
-      this.activeSessions.delete(token);
-      return false;
-    }
-    return true;
-  }
-
-  revokeSessionToken(token: string | undefined): void {
-    if (token) this.activeSessions.delete(token);
+  isAdminOwnerOrAdmin(email: string): boolean {
+    const member = this.findActiveMemberByEmail(email);
+    return Boolean(member && member.role === 'admin');
   }
 
   // ---------- Per-User Personalized Recommendation Engine ----------
@@ -985,42 +977,24 @@ export class ServerAdminStore {
     return this.users.map((u) => ({ ...u }));
   }
 
-  syncClientUser(input: { id: string; displayName: string; email: string }): ManagedUser {
-    const cleanId = normalizeUserId(input.id);
+  syncAuthenticatedFirebaseUser(input: { uid: string; displayName: string; email: string }): ManagedUser | null {
     const cleanEmail = input.email.trim().toLowerCase().slice(0, 120);
-    const cleanName = input.displayName.trim().slice(0, 80) || '客户端读者';
-
-    const byEmail = cleanEmail ? this.users.find((u) => u.email === cleanEmail) : undefined;
-    if (byEmail) {
-      byEmail.lastActiveAt = new Date().toISOString();
-      if (cleanName && byEmail.id !== DEFAULT_ADMIN_USER_ID) {
-        byEmail.displayName = cleanName;
-      }
-      this.ensureUserProfile(byEmail.id);
-      return { ...byEmail };
+    if (!cleanEmail) return null;
+    const member = this.users.find(
+      (u) => u.email.trim().toLowerCase() === cleanEmail && u.status === 'active',
+    );
+    if (!member) {
+      // Strictly reject unlisted or suspended users — never auto-register strangers
+      return null;
     }
-
-    const byId = this.users.find((u) => u.id === cleanId);
-    if (byId) {
-      byId.lastActiveAt = new Date().toISOString();
-      this.ensureUserProfile(byId.id);
-      return { ...byId };
+    member.lastActiveAt = new Date().toISOString();
+    const cleanName = input.displayName.trim().slice(0, 80);
+    if (cleanName && member.id !== DEFAULT_ADMIN_USER_ID) {
+      member.displayName = cleanName;
     }
-
-    const created: ManagedUser = {
-      id: cleanId,
-      displayName: cleanName,
-      email: cleanEmail || `${cleanId}@client.local`,
-      role: 'reader',
-      status: 'active',
-      subscriptionsCount: this.subscriptions.length,
-      eventsCount: 0,
-      lastActiveAt: new Date().toISOString(),
-      preferredTopics: [],
-    };
-    this.users = [...this.users, created];
-    this.ensureUserProfile(created.id);
-    return { ...created };
+    this.ensureUserProfile(member.id);
+    this.persistMembers();
+    return { ...member };
   }
 
   addUser(input: {
@@ -1049,6 +1023,7 @@ export class ServerAdminStore {
     };
     this.users = [...this.users, newUser];
     this.ensureUserProfile(newUser.id);
+    this.persistMembers();
     return { ...newUser };
   }
 
@@ -1058,11 +1033,20 @@ export class ServerAdminStore {
   ): ManagedUser | null {
     const user = this.users.find((u) => u.id === id);
     if (!user) return null;
+    if (user.id === DEFAULT_ADMIN_USER_ID) {
+      if (patch.role && patch.role !== 'admin') {
+        throw new Error('默认系统管理员不可降级角色。');
+      }
+      if (patch.status && patch.status !== 'active') {
+        throw new Error('默认系统管理员不可停用。');
+      }
+    }
     if (patch.role && ['admin', 'editor', 'reader'].includes(patch.role)) user.role = patch.role;
     if (patch.status && ['active', 'suspended'].includes(patch.status)) user.status = patch.status;
     if (typeof patch.displayName === 'string' && patch.displayName.trim()) {
       user.displayName = patch.displayName.trim().slice(0, 80);
     }
+    this.persistMembers();
     return { ...user };
   }
 
@@ -1073,7 +1057,11 @@ export class ServerAdminStore {
     const before = this.users.length;
     this.users = this.users.filter((u) => u.id !== id);
     this.userProfiles.delete(id);
-    return this.users.length < before;
+    if (this.users.length < before) {
+      this.persistMembers();
+      return true;
+    }
+    return false;
   }
 
   // ---------- Cloud API Key Status & Routing Policy (Never Exposes Raw Secret) ----------

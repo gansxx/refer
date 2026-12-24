@@ -260,7 +260,22 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
     } catch {
       // Ignore storage error
     }
+    try {
+      (window as Window & { AndroidSystemUi?: { setThemeMode?: (m: string) => void } })
+        .AndroidSystemUi?.setThemeMode?.(next);
+    } catch {
+      // Ignore bridge issues
+    }
   }, []);
+
+  useEffect(() => {
+    try {
+      (window as Window & { AndroidSystemUi?: { setThemeMode?: (m: string) => void } })
+        .AndroidSystemUi?.setThemeMode?.(themeMode);
+    } catch {
+      // Ignore bridge issues
+    }
+  }, [themeMode]);
 
   const updateLiteRTConfig = useCallback((next: LiteRTLMConfig) => {
     setLiteRTConfig(next);
@@ -442,12 +457,13 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
           displayName: nextUser.displayName || '客户端读者',
           email: nextUser.email || '',
         }).catch(() => undefined);
+        void loadFeedFromServer(uid);
       } else {
         setActiveUserId(DEFAULT_USER_ID);
       }
     });
     return () => unsub();
-  }, []);
+  }, [loadFeedFromServer]);
 
   const allArticles = useMemo(() => rankedArticles.map((r) => r.article), [rankedArticles]);
 

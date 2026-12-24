@@ -5,6 +5,7 @@ import type {
   GemmaConfig,
   SourceType,
 } from '../types';
+import { buildApiUrl, buildAuthHeaders } from './apiConfig';
 
 const VALID_CATEGORIES = ['AI 前沿', '系统工程', '芯片硬件', '产品设计', '能源科学', '行业观察'];
 
@@ -24,9 +25,9 @@ export interface FetchedFeedPayload {
 }
 
 export async function fetchExternalFeed(url: string): Promise<FetchedFeedPayload> {
-  const res = await fetch('/api/feeds/fetch', {
+  const res = await fetch(buildApiUrl('/api/feeds/fetch'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await buildAuthHeaders(),
     body: JSON.stringify({ url }),
   });
   const data = await res.json();
@@ -40,9 +41,9 @@ export async function summarizeWithGemini(
   article: Article,
   deepMode = false,
 ): Promise<AISummaryResult> {
-  const res = await fetch('/api/gemini/summarize', {
+  const res = await fetch(buildApiUrl('/api/gemini/summarize'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await buildAuthHeaders(),
     body: JSON.stringify({
       title: article.title,
       content: article.content || article.excerpt,
@@ -189,13 +190,9 @@ export async function sendGeminiChatMessage(params: {
   userId?: string;
   articleContext?: Article | null;
 }): Promise<{ reply: string; model: GeminiChatModel; timestamp: string }> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (params.userId) {
-    headers['X-User-Id'] = params.userId;
-  }
-  const res = await fetch('/api/gemini/chat', {
+  const res = await fetch(buildApiUrl('/api/gemini/chat'), {
     method: 'POST',
-    headers,
+    headers: await buildAuthHeaders({ userId: params.userId }),
     body: JSON.stringify({
       messages: params.messages,
       ...(params.model ? { model: params.model } : {}),
@@ -228,17 +225,9 @@ export async function streamGeminiChatMessage(params: {
   onDelta: (chunk: string) => void;
   onDone?: (payload: { reply: string; model: GeminiChatModel; timestamp: string }) => void;
 }): Promise<{ reply: string; model: GeminiChatModel; timestamp: string }> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream',
-  };
-  if (params.userId) {
-    headers['X-User-Id'] = params.userId;
-  }
-
-  const res = await fetch('/api/gemini/chat/stream', {
+  const res = await fetch(buildApiUrl('/api/gemini/chat/stream'), {
     method: 'POST',
-    headers,
+    headers: await buildAuthHeaders({ userId: params.userId, accept: 'text/event-stream' }),
     signal: params.signal,
     body: JSON.stringify({
       messages: params.messages,
@@ -367,9 +356,9 @@ export async function analyzeImageWithGemini(params: {
   model: string;
   createdAt: string;
 }> {
-  const res = await fetch('/api/gemini/analyze-image', {
+  const res = await fetch(buildApiUrl('/api/gemini/analyze-image'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await buildAuthHeaders(),
     body: JSON.stringify(params),
   });
   const data = await res.json();

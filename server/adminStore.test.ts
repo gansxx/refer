@@ -1,57 +1,79 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ServerAdminStore } from './adminStore';
+import { isLocalTestKeyEnabled, verifyLocalTestKey } from './firebaseAuth';
 
-test('adminStore initializes without hardcoded demo test users and protects default admin', () => {
-  const store = new ServerAdminStore();
+test('adminStore initializes with owner allowlist only and protects gansxxzhgo@gmail.com', () => {
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const users = store.getUsers();
   assert.equal(users.length, 1);
   assert.equal(users[0].id, 'usr-admin-1');
   assert.equal(users[0].email, 'gansxxzhgo@gmail.com');
-  assert.equal(users.some((u) => u.displayName.includes('林书瑶') || u.displayName.includes('陈知行')), false);
+  assert.equal(store.canAccessAdmin('gansxxzhgo@gmail.com'), true);
+  assert.equal(store.canAccessAdmin('GANSXXZHGO@GMAIL.COM'), true);
+  assert.equal(store.findActiveMemberByEmail('stranger@example.com'), undefined);
+  assert.equal(store.syncAuthenticatedFirebaseUser({
+    uid: 'uid-stranger',
+    displayName: '陌生人',
+    email: 'stranger@example.com',
+  }), null);
 
-  // Syncing a real client user registers them automatically
-  const synced = store.syncClientUser({
-    id: 'uid-real-reader',
-    displayName: '真实读者',
-    email: 'real.reader@example.com',
+  // Adding a new allowlisted member enables access for that email
+  const added = store.addUser({
+    displayName: '协作编辑',
+    email: 'editor.member@example.com',
+    role: 'editor',
   });
-  assert.equal(synced.id, 'uid-real-reader');
-  assert.equal(store.getUsers().length, 2);
+  assert.equal(added.email, 'editor.member@example.com');
+  assert.equal(store.canAccessAdmin('editor.member@example.com'), true);
 
-  // Default admin cannot be deleted
+  // Reader role can access client APIs but NOT admin console
+  store.addUser({
+    displayName: '普通读者',
+    email: 'reader.member@example.com',
+    role: 'reader',
+  });
+  assert.ok(store.findActiveMemberByEmail('reader.member@example.com'));
+  assert.equal(store.canAccessAdmin('reader.member@example.com'), false);
+
+  // Suspending a member revokes access immediately
+  store.updateUser(added.id, { status: 'suspended' });
+  assert.equal(store.findActiveMemberByEmail('editor.member@example.com'), undefined);
+  assert.equal(store.canAccessAdmin('editor.member@example.com'), false);
+
+  // Default owner cannot be deleted, downgraded, or suspended
   assert.throws(() => store.deleteUser('usr-admin-1'), /不可删除/);
+  assert.throws(() => store.updateUser('usr-admin-1', { role: 'reader' }), /不可降级/);
+  assert.throws(() => store.updateUser('usr-admin-1', { status: 'suspended' }), /不可停用/);
 });
 
-test('adminStore first-run passcode claim locks after first setup and validates login', () => {
-  const originalEnv = process.env.ADMIN_PASSCODE;
-  delete process.env.ADMIN_PASSCODE;
+test('local test key bypass works only when explicitly enabled with strong secret', () => {
+  const secret = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const disabledEnv = {
+    firebaseProjectId: 'online-tree-m6rpq',
+    firebaseWebApiKey: 'test-key',
+    adminOwnerEmail: 'gansxxzhgo@gmail.com',
+    allowLocalTestKey: false,
+    localDevTestKey: secret,
+  };
+  assert.equal(isLocalTestKeyEnabled(disabledEnv), false);
+  assert.equal(verifyLocalTestKey(secret, disabledEnv), null);
 
-  try {
-    const store = new ServerAdminStore();
-    assert.equal(store.getAuthStatus().needsSetup, true);
+  const shortSecretEnv = { ...disabledEnv, allowLocalTestKey: true, localDevTestKey: 'short' };
+  assert.equal(isLocalTestKeyEnabled(shortSecretEnv), false);
+  assert.equal(verifyLocalTestKey('short', shortSecretEnv), null);
 
-    assert.throws(() => store.claimFirstRunPasscode('123'), /6/);
-
-    const { token } = store.claimFirstRunPasscode('StrongAdmin#2026');
-    assert.equal(store.verifySessionToken(token), true);
-    assert.equal(store.verifySessionToken('invalid-token'), false);
-    assert.equal(store.getAuthStatus().needsSetup, false);
-
-    // Second claim must be rejected
-    assert.throws(() => store.claimFirstRunPasscode('AnotherPass#999'), /已初始化/);
-
-    // Wrong password rejected, right password succeeds
-    assert.throws(() => store.loginAdmin('WrongPass'), /不正确/);
-    const loginRes = store.loginAdmin('StrongAdmin#2026');
-    assert.equal(store.verifySessionToken(loginRes.token), true);
-  } finally {
-    if (originalEnv !== undefined) process.env.ADMIN_PASSCODE = originalEnv;
-  }
+  const enabledEnv = { ...disabledEnv, allowLocalTestKey: true, localDevTestKey: secret };
+  assert.equal(isLocalTestKeyEnabled(enabledEnv), true);
+  assert.equal(verifyLocalTestKey('wrong-key', enabledEnv), null);
+  const okIdentity = verifyLocalTestKey(secret, enabledEnv);
+  assert.ok(okIdentity);
+  assert.equal(okIdentity.email, 'gansxxzhgo@gmail.com');
+  assert.equal(okIdentity.authMethod, 'local-test-key');
 });
 
 test('per-user recommendation engine strictly isolates user profiles, events, and read states', () => {
-  const store = new ServerAdminStore();
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const userA = 'user-alice';
   const userB = 'user-bob';
 
@@ -88,7 +110,7 @@ test('per-user recommendation engine strictly isolates user profiles, events, an
 });
 
 test('personalized recommended subscription sources adapt to user reading history and exclude already subscribed URLs', () => {
-  const store = new ServerAdminStore();
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const userA = 'user-design-lover';
   const designArticle = store.getAllArticles().find((a) => a.category === '产品设计');
   assert.ok(designArticle);
@@ -120,7 +142,7 @@ test('personalized recommended subscription sources adapt to user reading histor
 });
 
 test('scheduler config updates and run log recording work properly', () => {
-  const store = new ServerAdminStore();
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const initial = store.getSchedulerConfig();
   assert.equal(initial.enabled, false);
 
@@ -169,7 +191,7 @@ test('getCloudAIConfig never exposes raw GEMINI_API_KEY', () => {
 });
 
 test('getPaginatedArticles returns lightweight metadata without full bodies and filters video/fulltext cleanly', () => {
-  const store = new ServerAdminStore();
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const page1 = store.getPaginatedArticles({ page: 1, pageSize: 3 });
   assert.equal(page1.items.length, 3);
   assert.ok(page1.total >= 6);
@@ -189,7 +211,7 @@ test('getPaginatedArticles returns lightweight metadata without full bodies and 
 });
 
 test('resetUserRecommendationRefresh advances refreshSeed and getUserArticleById preserves read + full text', () => {
-  const store = new ServerAdminStore();
+  const store = new ServerAdminStore({ persistMembersPath: null });
   const seed1 = store.resetUserRecommendationRefresh('usr-admin-1');
   const seed2 = store.resetUserRecommendationRefresh('usr-admin-1');
   assert.notEqual(seed1, seed2);
