@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Cloud,
   Cpu,
+  Download,
   ExternalLink,
   LogIn,
   LogOut,
@@ -86,6 +87,53 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
   const [checkingBackend, setCheckingBackend] = useState(false);
   const [emailLoginLoading, setEmailLoginLoading] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const [latestReleaseUrl, setLatestReleaseUrl] = useState<string | null>(null);
+
+  const androidUpdater = (
+    typeof window !== 'undefined'
+      ? (window as Window & {
+          AndroidUpdater?: {
+            getAppVersion?: () => string;
+            getGithubRepo?: () => string;
+            checkForUpdates?: () => void;
+            openReleasesPage?: () => void;
+          };
+        }).AndroidUpdater
+      : undefined
+  );
+  const nativeAppVersion = androidUpdater?.getAppVersion?.() || '';
+  const githubRepo = androidUpdater?.getGithubRepo?.() || 'gansxx/refer';
+  const releasesPageUrl = `https://github.com/${githubRepo}/releases/latest`;
+
+  const handleCheckForUpdates = async () => {
+    setUpdateStatusMsg(null);
+    setLatestReleaseUrl(null);
+    if (androidUpdater?.checkForUpdates) {
+      setUpdateStatusMsg('已发起原生 GitHub Releases 检查更新...');
+      androidUpdater.checkForUpdates();
+      return;
+    }
+    setCheckingUpdate(true);
+    try {
+      const res = await fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) {
+        throw new Error(`GitHub Releases API 返回 HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { tag_name?: string; html_url?: string };
+      setLatestReleaseUrl(data.html_url || releasesPageUrl);
+      setUpdateStatusMsg(`当前为 Web 客户端，GitHub 最新版本：${data.tag_name || '未知'}`);
+    } catch (err) {
+      setUpdateStatusMsg(
+        err instanceof Error ? `${err.message}（可点击 Releases 手动查看）` : '检查更新失败',
+      );
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const handleSaveBackendUrl = async () => {
     setCheckingBackend(true);
@@ -737,6 +785,56 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
               <span>打开管理面板</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
+          </div>
+
+          {/* App Version & GitHub Releases In-App Self-Updater */}
+          <div className="p-4 sm:p-5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <Download className="w-4 h-4 text-[#FF5C00] shrink-0" />
+                  <h4 className={`text-sm font-semibold ${primaryText}`}>应用版本与内部更新</h4>
+                </div>
+                <p className={`text-xs ${mutedText}`}>
+                  当前版本：
+                  <span className={`font-mono ml-1 ${primaryText}`}>
+                    {nativeAppVersion ? `v${nativeAppVersion}` : 'Web 客户端'}
+                  </span>
+                  <span className="mx-1.5">·</span>
+                  <span>更新源：{githubRepo}</span>
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={checkingUpdate}
+                  onClick={() => void handleCheckForUpdates()}
+                  className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-lg bg-[#FF5C00] hover:bg-[#E05100] text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                  <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (androidUpdater?.openReleasesPage) {
+                      androidUpdater.openReleasesPage();
+                    } else {
+                      window.open(latestReleaseUrl || releasesPageUrl, '_blank', 'noopener,noreferrer');
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 px-3 h-9 rounded-lg border text-xs whitespace-nowrap ${subCardClass} ${primaryText}`}
+                >
+                  <span>Releases</span>
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+            {updateStatusMsg && (
+              <p className={`text-xs rounded-lg px-3 py-2 border ${subCardClass} ${primaryText}`}>
+                {updateStatusMsg}
+              </p>
+            )}
           </div>
         </section>
       </div>
