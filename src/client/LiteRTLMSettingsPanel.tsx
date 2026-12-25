@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { User } from 'firebase/auth';
+import { getCfAuthUrl, resetCfAuthUrl, setCfAuthUrl, signInWithCfPassword, signUpWithCfAuth, type CfAuthUser } from '../lib/cfAuthClient';
 import {
   CheckCircle2,
   ChevronDown,
@@ -40,7 +40,6 @@ import {
   setLocalTestKey,
 } from '../lib/apiConfig';
 import { checkBackendHealth } from '../lib/serverApi';
-import { signInWithEmailPassword } from '../lib/firebase';
 
 interface Props {
   theme: ClientThemeMode;
@@ -49,7 +48,7 @@ interface Props {
   onChange: (next: LiteRTLMConfig) => void;
   offlineCache: Record<string, OfflineCachedArticle>;
   onClearAllCache: () => void;
-  user: User | null;
+  user: CfAuthUser | null;
   activeUserId: string;
   authLoading: boolean;
   onSignIn: () => void;
@@ -87,6 +86,8 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   const [backendStatusMsg, setBackendStatusMsg] = useState<string | null>(null);
   const [checkingBackend, setCheckingBackend] = useState(false);
   const [emailLoginLoading, setEmailLoginLoading] = useState(false);
+  const [cfAuthUrlInput, setCfAuthUrlInput] = useState(() => getCfAuthUrl());
+  const [cfAuthMode, setCfAuthMode] = useState<'login' | 'signup'>('login');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
   const [latestReleaseUrl, setLatestReleaseUrl] = useState<string | null>(null);
@@ -141,10 +142,12 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
     try {
       const saved = setApiBaseUrl(serverUrlInput);
       setServerUrlInput(saved);
+      const savedAuth = setCfAuthUrl(cfAuthUrlInput);
+      setCfAuthUrlInput(savedAuth);
       const health = await checkBackendHealth();
       setBackendStatusMsg(
         health.ok
-          ? `已连接：${saved}（鉴权模式：${health.authMode || 'firebase-allowlist'}）`
+          ? `已连接：${saved}（鉴权模式：${health.authMode || 'cf-d1-auth-allowlist'}）`
           : '服务返回异常状态',
       );
     } catch (err) {
@@ -157,6 +160,8 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   const handleResetBackendUrl = async () => {
     const def = resetApiBaseUrl();
     setServerUrlInput(def);
+    const defAuth = resetCfAuthUrl();
+    setCfAuthUrlInput(defAuth);
     setBackendStatusMsg(`已恢复默认云端地址：${def}`);
   };
 
@@ -165,10 +170,15 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
     setEmailLoginLoading(true);
     setBackendStatusMsg(null);
     try {
-      await signInWithEmailPassword(emailInput, passwordInput);
+      if (cfAuthMode === 'signup') {
+        await signUpWithCfAuth(emailInput, passwordInput);
+        setBackendStatusMsg('CF Auth 注册并登录成功，正在同步推荐流...');
+      } else {
+        await signInWithCfPassword(emailInput, passwordInput);
+        setBackendStatusMsg('CF Auth 登录成功，正在同步推荐流...');
+      }
       setPasswordInput('');
       setShowEmailLogin(false);
-      setBackendStatusMsg('Firebase 邮箱登录成功，正在同步推荐流...');
     } catch (err) {
       setBackendStatusMsg(err instanceof Error ? err.message : '邮箱登录失败');
     } finally {
@@ -601,7 +611,7 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
               {user ? (
                 <p className={`text-xs truncate flex items-center gap-1.5 ${mutedText}`}>
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>{user.displayName || user.email}（独立画像已同步）</span>
+                  <span>{(typeof user.user_metadata?.full_name === 'string' && user.user_metadata.full_name) || user.email}（CF Auth 已登录）</span>
                 </p>
               ) : (
                 <p className={`text-xs ${mutedText}`}>
@@ -622,7 +632,7 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
             ) : (
               <button
                 type="button"
-                onClick={onSignIn}
+                onClick={() => setShowEmailLogin(true)}
                 disabled={authLoading}
                 className={`inline-flex items-center gap-1.5 px-4 h-10 rounded-xl text-xs font-semibold shrink-0 disabled:opacity-50 ${
                   isDark
@@ -631,7 +641,7 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
                 }`}
               >
                 <LogIn className="w-3.5 h-3.5" />
-                <span>{authLoading ? '登录中...' : 'Google 登录'}</span>
+                <span>{authLoading ? '处理中...' : '账号登录'}</span>
               </button>
             )}
           </div>
@@ -676,34 +686,47 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
                   onClick={() => setShowEmailLogin((v) => !v)}
                   className={`text-xs underline underline-offset-2 ${mutedText}`}
                 >
-                  {showEmailLogin ? '收起 Firebase 邮箱密码登录' : 'Android WebView 无法弹窗？改用邮箱密码登录'}
+                  {showEmailLogin ? '收起 CF Auth 登录 / 注册' : '使用 Cloudflare Auth 账号登录 / 注册'}
                 </button>
                 {showEmailLogin && (
-                  <form onSubmit={handleEmailPasswordLogin} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="space-y-2">
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setCfAuthMode('login')} className={`px-3 h-7 rounded-md text-xs border ${cfAuthMode === 'login' ? 'bg-[#FF5C00] border-[#FF5C00] text-white' : subCardClass}`}>登录</button>
+                      <button type="button" onClick={() => setCfAuthMode('signup')} className={`px-3 h-7 rounded-md text-xs border ${cfAuthMode === 'signup' ? 'bg-[#FF5C00] border-[#FF5C00] text-white' : subCardClass}`}>首次注册</button>
+                    </div>
                     <input
-                      type="email"
-                      required
-                      value={emailInput}
-                      onChange={(e) => setEmailInput(e.target.value)}
-                      placeholder="已授权 Firebase 邮箱"
-                      className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
+                      type="url"
+                      value={cfAuthUrlInput}
+                      onChange={(e) => setCfAuthUrlInput(e.target.value)}
+                      placeholder="CF Auth 地址：https://cf-d1-auth.tesssuunmao.workers.dev"
+                      className={`w-full h-9 px-3 rounded-lg border text-xs font-mono ${subCardClass} ${primaryText}`}
                     />
-                    <input
-                      type="password"
-                      required
-                      value={passwordInput}
-                      onChange={(e) => setPasswordInput(e.target.value)}
-                      placeholder="密码"
-                      className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
-                    />
-                    <button
-                      type="submit"
-                      disabled={emailLoginLoading}
-                      className="h-9 rounded-lg bg-slate-900 text-white text-xs font-medium disabled:opacity-50"
-                    >
-                      {emailLoginLoading ? '登录中...' : '登录'}
-                    </button>
-                  </form>
+                    <form onSubmit={handleEmailPasswordLogin} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="email"
+                        required
+                        value={emailInput}
+                        onChange={(e) => setEmailInput(e.target.value)}
+                        placeholder="已授权邮箱地址"
+                        className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
+                      />
+                      <input
+                        type="password"
+                        required
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        placeholder="密码"
+                        className={`h-9 px-3 rounded-lg border text-xs ${subCardClass} ${primaryText}`}
+                      />
+                      <button
+                        type="submit"
+                        disabled={emailLoginLoading}
+                        className="h-9 rounded-lg bg-slate-900 text-white text-xs font-medium disabled:opacity-50"
+                      >
+                        {emailLoginLoading ? '处理中...' : cfAuthMode === 'signup' ? '注册' : '登录'}
+                      </button>
+                    </form>
+                  </div>
                 )}
               </div>
             )}

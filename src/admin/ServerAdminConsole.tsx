@@ -94,8 +94,21 @@ import {
   setApiBaseUrl,
   setLocalTestKey,
 } from '../lib/apiConfig';
-import { auth, signInWithEmailPassword, signInWithGoogle, signOutUser } from '../lib/firebase';
-import { onAuthStateChanged } from 'firebase/auth';
+import {
+  getCfAuthUrl,
+  onCfAuthStateChange,
+  resetCfAuthUrl,
+  setCfAuthUrl,
+  signInWithCfPassword,
+  signOutFromCfAuth,
+  signUpWithCfAuth,
+} from '../lib/cfAuthClient';
+import {
+  identifyUser,
+  initAnalytics,
+  resetAnalyticsIdentity,
+  trackEvent,
+} from '../lib/analytics';
 import { RecommendationLab } from '../components/RecommendationLab';
 import { PaginationBar } from '../components/PaginationBar';
 
@@ -148,13 +161,15 @@ export const ServerAdminConsole: React.FC<Props> = ({
   onReturnToClient,
 }) => {
   const [serverUrlInput, setServerUrlInput] = useState<string>(() => getApiBaseUrl());
+  const [cfAuthUrlInput, setCfAuthUrlInput] = useState<string>(() => getCfAuthUrl());
+  const [authFormMode, setAuthFormMode] = useState<'login' | 'signup'>('login');
+  const [displayNameInput, setDisplayNameInput] = useState('');
   const [localKeyInput, setLocalKeyInput] = useState<string>(() => getLocalTestKey());
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [showEmailForm, setShowEmailForm] = useState(false);
-  const [showLocalKeyPanel, setShowLocalKeyPanel] = useState(() => Boolean(getLocalTestKey()) || isLocalBackendUrl());
+    const [showLocalKeyPanel, setShowLocalKeyPanel] = useState(() => Boolean(getLocalTestKey()) || isLocalBackendUrl());
   const [sessionActive, setSessionActive] = useState(false);
-  const adminToken = sessionActive ? 'firebase-session' : null;
+  const adminToken = sessionActive ? 'cf-auth-session' : null;
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -554,8 +569,8 @@ export const ServerAdminConsole: React.FC<Props> = ({
       }
       if (status.authenticated) {
         setSessionActive(true);
-        onAdminTokenChange?.('firebase-session');
-        await loadOverview('firebase-session');
+        onAdminTokenChange?.('cf-auth-session');
+        await loadOverview('cf-auth-session');
       } else {
         setSessionActive(false);
         onAdminTokenChange?.(null);
@@ -574,7 +589,11 @@ export const ServerAdminConsole: React.FC<Props> = ({
   }, [loadOverview, onAdminTokenChange]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, () => {
+    initAnalytics('admin-panel');
+    const unsub = onCfAuthStateChange((cfUser) => {
+      if (cfUser?.email) {
+        identifyUser(cfUser.email, { role: 'admin_candidate', surface: 'admin-panel' });
+      }
       void refreshAuthAndOverview();
     });
     return () => unsub();
@@ -585,72 +604,58 @@ export const ServerAdminConsole: React.FC<Props> = ({
     try {
       const next = setApiBaseUrl(serverUrlInput);
       setServerUrlInput(next);
+      const nextAuth = setCfAuthUrl(cfAuthUrlInput);
+      setCfAuthUrlInput(nextAuth);
       setShowLocalKeyPanel(Boolean(getLocalTestKey()) || isLocalBackendUrl(next));
       await refreshAuthAndOverview();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '服务端地址格式无效。');
+      setAuthError(err instanceof Error ? err.message : '服务地址格式无效。');
     }
   };
 
   const handleResetServerUrl = async () => {
     const next = resetApiBaseUrl();
     setServerUrlInput(next);
+    const nextAuth = resetCfAuthUrl();
+    setCfAuthUrlInput(nextAuth);
     setShowLocalKeyPanel(Boolean(getLocalTestKey()) || isLocalBackendUrl(next));
     await refreshAuthAndOverview();
   };
 
-  const handleGoogleSignIn = async () => {
-    setAuthError(null);
-    setSubmittingAuth(true);
-    try {
-      const user = await signInWithGoogle();
-      const idToken = await user.getIdToken(true);
-      const res = await verifyAdminAuth({ idToken });
-      clearLocalTestKey();
-      setLocalKeyInput('');
-      setAuthStatus((prev) => ({
-        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
-        authenticated: true,
-        user: res.user,
-      }));
-      setSessionActive(true);
-      onAdminTokenChange?.('firebase-session');
-      await loadOverview('firebase-session', targetUserId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google / Firebase 登录失败。';
-      if (msg.includes('unauthorized-domain')) {
-        setAuthError(
-          `当前域名（${window.location.hostname}）尚未加入 Firebase Authentication Authorized Domains，请先在 Firebase Console 添加该域名，或使用邮箱密码/本地测试密钥登录。`,
-        );
-      } else {
-        setAuthError(msg);
-      }
-    } finally {
-      setSubmittingAuth(false);
-    }
-  };
-
-  const handleEmailSignIn = async (e: React.FormEvent) => {
+  const handleCfAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setSubmittingAuth(true);
     try {
-      const user = await signInWithEmailPassword(emailInput, passwordInput);
-      const idToken = await user.getIdToken(true);
-      const res = await verifyAdminAuth({ idToken });
+      let accessToken = '';
+      if (authFormMode === 'signup') {
+        const res = await signUpWithCfAuth(emailInput, passwordInput, displayNameInput || undefined);
+        if (!res.session?.access_token) {
+          setAuthError('注册成功，请查收确认邮件后再登录。');
+          return;
+        }
+        accessToken = res.session.access_token;
+      } else {
+        const session = await signInWithCfPassword(emailInput, passwordInput);
+        accessToken = session.access_token;
+      }
+      const verified = await verifyAdminAuth({ accessToken });
       clearLocalTestKey();
       setLocalKeyInput('');
       setPasswordInput('');
+      identifyUser(verified.user.email, { role: verified.user.role, auth_method: 'cf-auth' });
+      trackEvent('admin_login_succeeded', { auth_method: 'cf-auth', mode: authFormMode });
       setAuthStatus((prev) => ({
-        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
+        ...(prev ?? { configured: true, needsSetup: false, source: 'cf-d1-auth' }),
         authenticated: true,
-        user: res.user,
+        user: verified.user,
       }));
       setSessionActive(true);
-      onAdminTokenChange?.('firebase-session');
-      await loadOverview('firebase-session', targetUserId);
+      onAdminTokenChange?.('cf-auth-session');
+      await loadOverview('cf-auth-session', targetUserId);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '邮箱登录验证失败。');
+      trackEvent('admin_login_failed', { mode: authFormMode });
+      setAuthError(err instanceof Error ? err.message : 'Cloudflare Auth 登录验证失败。');
     } finally {
       setSubmittingAuth(false);
     }
@@ -664,14 +669,16 @@ export const ServerAdminConsole: React.FC<Props> = ({
       const key = localKeyInput.trim();
       const res = await verifyAdminAuth({ localTestKey: key });
       setLocalTestKey(key);
+      identifyUser(res.user.email, { role: res.user.role, auth_method: 'local-test-key' });
+      trackEvent('admin_login_succeeded', { auth_method: 'local-test-key' });
       setAuthStatus((prev) => ({
-        ...(prev ?? { configured: true, needsSetup: false, source: 'firebase' }),
+        ...(prev ?? { configured: true, needsSetup: false, source: 'cf-d1-auth' }),
         authenticated: true,
         user: res.user,
       }));
       setSessionActive(true);
-      onAdminTokenChange?.('firebase-session');
-      await loadOverview('firebase-session', targetUserId);
+      onAdminTokenChange?.('cf-auth-session');
+      await loadOverview('cf-auth-session', targetUserId);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '本地测试通信密钥验证失败。');
     } finally {
@@ -680,10 +687,12 @@ export const ServerAdminConsole: React.FC<Props> = ({
   };
 
   const handleLogout = async () => {
+    trackEvent('admin_logout');
     await logoutAdminSession().catch(() => undefined);
     clearLocalTestKey();
     setLocalKeyInput('');
-    await signOutUser().catch(() => undefined);
+    await signOutFromCfAuth().catch(() => undefined);
+    resetAnalyticsIdentity();
     setSessionActive(false);
     onAdminTokenChange?.(null);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: undefined } : prev));
@@ -1132,7 +1141,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
                   墨流服务端 Web 管理面板
                 </h1>
                 <p className="text-xs text-slate-500">
-                  Firebase 白名单鉴权 · 独立部署控制中心
+                  Cloudflare D1 Auth 鉴权 · PostHog 数据收集
                 </p>
               </div>
             </div>
@@ -1142,13 +1151,24 @@ export const ServerAdminConsole: React.FC<Props> = ({
             <label htmlFor="admin-server-url" className="font-medium text-slate-700 block">
               后端 API 地址
             </label>
+            <input
+              id="admin-server-url"
+              type="url"
+              value={serverUrlInput}
+              onChange={(e) => setServerUrlInput(e.target.value)}
+              placeholder="https://foliostream-api.tesssuunmao.workers.dev"
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-[11px] focus:outline-none focus:border-[#1D4ED8]"
+            />
+            <label htmlFor="admin-auth-url" className="font-medium text-slate-700 block pt-1">
+              CF Auth 服务地址
+            </label>
             <div className="flex gap-2">
               <input
-                id="admin-server-url"
+                id="admin-auth-url"
                 type="url"
-                value={serverUrlInput}
-                onChange={(e) => setServerUrlInput(e.target.value)}
-                placeholder="https://foliostream-api.tesssuunmao.workers.dev"
+                value={cfAuthUrlInput}
+                onChange={(e) => setCfAuthUrlInput(e.target.value)}
+                placeholder="https://cf-d1-auth.tesssuunmao.workers.dev"
                 className="flex-1 h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-[11px] focus:outline-none focus:border-[#1D4ED8]"
               />
               <button
@@ -1183,55 +1203,69 @@ export const ServerAdminConsole: React.FC<Props> = ({
           </div>
 
           <div className="space-y-3">
-            <div className="text-xs text-slate-600 leading-relaxed">
-              仅已在服务端授权的 Firebase 成员账号可登录（默认管理员：<span className="font-mono text-slate-900">gansxxzhgo@gmail.com</span>）。
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100">
+              <button
+                type="button"
+                onClick={() => setAuthFormMode('login')}
+                className={`h-8 rounded-lg text-xs font-medium transition-colors ${authFormMode === 'login' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}`}
+              >
+                CF Auth 登录
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthFormMode('signup')}
+                className={`h-8 rounded-lg text-xs font-medium transition-colors ${authFormMode === 'signup' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}`}
+              >
+                首次注册
+              </button>
             </div>
 
-            <button
-              type="button"
-              disabled={submittingAuth}
-              onClick={() => void handleGoogleSignIn()}
-              className="w-full h-11 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-sm font-medium text-white transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-            >
-              <Lock className="w-4 h-4" />
-              <span>{submittingAuth ? '正在验证...' : '使用 Google / Firebase 账号登录'}</span>
-            </button>
+            <div className="text-[11px] text-slate-600 leading-relaxed">
+              仅已在服务端白名单授权的邮箱可访问管理面板（默认管理员：<span className="font-mono text-slate-900">gansxxzhgo@gmail.com</span>）。
+            </div>
 
-            <button
-              type="button"
-              onClick={() => setShowEmailForm((v) => !v)}
-              className="w-full h-9 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
-            >
-              {showEmailForm ? '收起邮箱密码登录' : '使用 Firebase 邮箱密码登录'}
-            </button>
-
-            {showEmailForm && (
-              <form onSubmit={handleEmailSignIn} className="space-y-2.5 pt-1">
+            <form onSubmit={handleCfAuthSubmit} className="space-y-2.5">
+              {authFormMode === 'signup' && (
                 <input
-                  type="email"
-                  required
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="已授权的 Firebase 邮箱"
+                  type="text"
+                  value={displayNameInput}
+                  onChange={(e) => setDisplayNameInput(e.target.value)}
+                  placeholder="显示昵称（可选）"
                   className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
                 />
-                <input
-                  type="password"
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="密码"
-                  className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
-                />
-                <button
-                  type="submit"
-                  disabled={submittingAuth}
-                  className="w-full h-10 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-medium text-white disabled:opacity-50"
-                >
-                  邮箱登录并验证权限
-                </button>
-              </form>
-            )}
+              )}
+              <input
+                type="email"
+                required
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="已授权的邮箱地址"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
+              />
+              <input
+                type="password"
+                required
+                minLength={authFormMode === 'signup' ? 8 : 1}
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder={authFormMode === 'signup' ? '密码（至少 8 位，含大小写与数字/符号）' : '密码'}
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-[#1D4ED8]"
+              />
+              <button
+                type="submit"
+                disabled={submittingAuth}
+                className="w-full h-11 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-sm font-medium text-white transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                <Lock className="w-4 h-4" />
+                <span>
+                  {submittingAuth
+                    ? '正在验证...'
+                    : authFormMode === 'signup'
+                      ? '注册并验证管理权限'
+                      : '登录并进入管理台'}
+                </span>
+              </button>
+            </form>
 
             <div className="pt-2 border-t border-slate-100">
               <button
@@ -1366,6 +1400,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
                   data-testid={`admin-tab-${item.id}`}
                   onClick={() => {
                     setActiveTab(item.id);
+                    trackEvent('admin_tab_changed', { tab: item.id });
                     onSelectClose?.();
                     if (item.id === 'traffic') {
                       void handleRefreshTraffic();
@@ -1407,7 +1442,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
         <div className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-[11px] space-y-0.5">
           <div className="font-medium text-slate-800 truncate">{authStatus?.user?.email || 'gansxxzhgo@gmail.com'}</div>
           <div className="text-[10px] font-mono text-slate-500 truncate">
-            {authStatus?.user?.role || 'admin'} · {authStatus?.user?.authMethod === 'local-test-key' ? '本地密钥' : 'Firebase'}
+            {authStatus?.user?.role || 'admin'} · {authStatus?.user?.authMethod === 'local-test-key' ? '本地密钥' : 'CF Auth'}
           </div>
         </div>
         {onReturnToClient && (

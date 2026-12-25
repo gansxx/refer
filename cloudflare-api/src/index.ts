@@ -1,16 +1,23 @@
 /**
  * FolioStream Decoupled Backend API — Cloudflare Workers + D1
- * Auth: Firebase ID Token (RS256 + Identity Toolkit) + D1 Member Allowlist
+ * Auth: Local CF D1 Auth (cf-d1-auth HS256 JWT + live /auth/v1/user session check) + D1 Member Allowlist
+ * Analytics: Server-side proxy to deployed analyze_posthog Cloud Run service
  * Local dev bypass: X-Local-Test-Key (strictly disabled in production)
  */
 import {
   authenticateRequest,
   isLocalTestKeyEnabled,
-  verifyFirebaseIdToken,
+  verifyCfAuthAccessToken,
   verifyLocalTestKey,
-  type FirebaseAuthEnv,
+  type CfAuthEnv,
   type VerifiedIdentity,
-} from '../../server/firebaseAuth.ts';
+} from '../../server/cfAuth.ts';
+import {
+  captureBackendEvent,
+  forwardEventsToPostHog,
+  normalizeAnalyticsBatch,
+  type PostHogEnv,
+} from '../../server/posthogClient.ts';
 import {
   computeIncrementalNewItems,
   discoverFeedLinksInHtml,
@@ -42,8 +49,12 @@ import {
 
 export interface WorkerEnv {
   DB: D1Database;
-  FIREBASE_PROJECT_ID: string;
-  FIREBASE_WEB_API_KEY: string;
+  CF_AUTH_SERVICE?: Fetcher;
+  CF_AUTH_URL: string;
+  CF_AUTH_JWT_ISSUER: string;
+  CF_AUTH_JWT_SECRET?: string;
+  POSTHOG_URL: string;
+  POSTHOG_INGEST_API_KEY?: string;
   ADMIN_OWNER_EMAIL: string;
   ALLOW_LOCAL_TEST_KEY: string;
   LOCAL_DEV_TEST_KEY?: string;
@@ -61,13 +72,27 @@ const ALLOWED_INTERACTIONS = new Set<InteractionType>([
 ]);
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
-function getAuthEnv(env: WorkerEnv): FirebaseAuthEnv {
+function getAuthEnv(env: WorkerEnv): CfAuthEnv {
   return {
-    firebaseProjectId: (env.FIREBASE_PROJECT_ID || 'online-tree-m6rpq').trim(),
-    firebaseWebApiKey: (env.FIREBASE_WEB_API_KEY || '').trim(),
+    cfAuthUrl: (env.CF_AUTH_URL || 'https://cf-d1-auth.tesssuunmao.workers.dev').trim(),
+    cfAuthJwtIssuer: (env.CF_AUTH_JWT_ISSUER || 'cf-d1-auth').trim(),
+    cfAuthJwtSecret: env.CF_AUTH_JWT_SECRET?.trim() || undefined,
     adminOwnerEmail: (env.ADMIN_OWNER_EMAIL || 'gansxxzhgo@gmail.com').trim().toLowerCase(),
     allowLocalTestKey: String(env.ALLOW_LOCAL_TEST_KEY || '').toLowerCase() === 'true',
     localDevTestKey: env.LOCAL_DEV_TEST_KEY || '',
+    fetcher: env.CF_AUTH_SERVICE
+      ? (input, init) => env.CF_AUTH_SERVICE!.fetch(input, init)
+      : undefined,
+  };
+}
+
+function getPostHogEnv(env: WorkerEnv): PostHogEnv {
+  return {
+    posthogUrl: (
+      env.POSTHOG_URL || 'https://posthog-web-analytics-154630058653.us-central1.run.app'
+    ).trim(),
+    posthogIngestApiKey: env.POSTHOG_INGEST_API_KEY?.trim() || undefined,
+    serviceEnv: 'production',
   };
 }
 
@@ -392,14 +417,14 @@ async function resolveAuth(
     };
   }
   if (!identity) {
-    return { ok: false, status: 401, error: '请先使用已授权的 Firebase 账号登录。' };
+    return { ok: false, status: 401, error: '请先使用已授权的 Cloudflare Auth 账号登录。' };
   }
   const member = await store.findActiveMemberByEmail(identity.email);
   if (!member) {
     return {
       ok: false,
       status: 403,
-      error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+      error: `该账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
     };
   }
   return { ok: true, identity, member };
@@ -426,11 +451,12 @@ export default {
     const method = request.method.toUpperCase();
     const store = new D1FolioStore(env.DB, env.ADMIN_OWNER_EMAIL || 'gansxxzhgo@gmail.com');
     const authEnv = getAuthEnv(env);
+    const posthogEnv = getPostHogEnv(env);
 
     try {
       await store.ensureSeeded();
 
-      // ---------- Public Health & Auth Endpoints ----------
+      // ---------- Public Health, Analytics Proxy & Auth Endpoints ----------
       if (pathname === '/api/health' && method === 'GET') {
         const cloudCfg = await store.getCloudAIConfig(env.GEMINI_API_KEY);
         const scheduler = await store.getSchedulerConfig();
@@ -439,13 +465,41 @@ export default {
             ok: true,
             runtime: 'cloudflare-workers-d1',
             architecture: 'client-server-decoupled',
-            authMode: 'firebase-allowlist',
-            firebaseProjectId: authEnv.firebaseProjectId,
+            authMode: 'cf-d1-auth-allowlist',
+            cfAuthUrl: authEnv.cfAuthUrl,
+            posthogUrl: posthogEnv.posthogUrl,
+            posthogConfigured: Boolean(posthogEnv.posthogIngestApiKey),
             localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
             geminiConfigured: cloudCfg.apiKeyConfigured,
             schedulerEnabled: scheduler.enabled,
           },
           200,
+          cors,
+        );
+      }
+
+      if (pathname === '/api/analytics/capture' && method === 'POST') {
+        const body = await readJsonBody(request);
+        let authedEmail: string | undefined;
+        const authRes = await resolveAuth(request, env, store);
+        if (authRes.ok) {
+          authedEmail = authRes.member.email;
+        }
+        const events = normalizeAnalyticsBatch(body, {
+          authenticatedEmail: authedEmail,
+          serviceEnv: 'production',
+          origin: request.headers.get('Origin') || undefined,
+        });
+        const forwarded = await forwardEventsToPostHog(events, posthogEnv);
+        return jsonResponse(
+          {
+            ok: forwarded.ok,
+            received: events.length,
+            forwarded: forwarded.forwarded,
+            posthogStatus: forwarded.status,
+            ...(forwarded.error ? { error: forwarded.error } : {}),
+          },
+          forwarded.ok ? 200 : 502,
           cors,
         );
       }
@@ -456,12 +510,13 @@ export default {
           authRes.ok && (authRes.member.role === 'admin' || authRes.member.role === 'editor');
         return jsonResponse(
           {
-            authMode: 'firebase-allowlist',
-            firebaseProjectId: authEnv.firebaseProjectId,
+            authMode: 'cf-d1-auth-allowlist',
+            cfAuthUrl: authEnv.cfAuthUrl,
+            posthogConfigured: Boolean(posthogEnv.posthogIngestApiKey),
             localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
             configured: true,
             needsSetup: false,
-            source: 'firebase',
+            source: 'cf-d1-auth',
             authenticated: isAdmin,
             user: authRes.ok
               ? {
@@ -481,12 +536,14 @@ export default {
       if (pathname === '/api/admin/auth/verify' && method === 'POST') {
         const body = await readJsonBody(request);
         const authHeader = request.headers.get('Authorization') || '';
-        const idToken =
-          typeof body.idToken === 'string' && body.idToken.trim()
-            ? body.idToken.trim()
-            : authHeader.startsWith('Bearer ')
-              ? authHeader.slice(7).trim()
-              : '';
+        const accessToken =
+          typeof body.accessToken === 'string' && body.accessToken.trim()
+            ? body.accessToken.trim()
+            : typeof body.idToken === 'string' && body.idToken.trim()
+              ? body.idToken.trim()
+              : authHeader.toLowerCase().startsWith('bearer ')
+                ? authHeader.slice(7).trim()
+                : '';
         const localTestKey =
           typeof body.localTestKey === 'string' && body.localTestKey.trim()
             ? body.localTestKey.trim()
@@ -496,36 +553,43 @@ export default {
         try {
           if (localTestKey) {
             identity = verifyLocalTestKey(localTestKey, authEnv);
-            if (!identity && !idToken) {
+            if (!identity && !accessToken) {
               return jsonResponse(
                 {
                   error: isLocalTestKeyEnabled(authEnv)
                     ? '本地测试通信密钥不正确。'
-                    : '生产环境未启用本地测试通信密钥，请使用已授权的 Firebase 账号登录。',
+                    : '生产环境未启用本地测试通信密钥，请使用已授权的 Cloudflare Auth 账号登录。',
                 },
                 401,
                 cors,
               );
             }
           }
-          if (!identity && idToken) {
-            identity = await verifyFirebaseIdToken(idToken, authEnv);
+          if (!identity && accessToken) {
+            identity = await verifyCfAuthAccessToken(accessToken, authEnv);
           }
         } catch (err) {
           return jsonResponse(
-            { error: err instanceof Error ? err.message : 'Firebase 身份验证失败。' },
+            { error: err instanceof Error ? err.message : 'CF Auth 身份验证失败。' },
             401,
             cors,
           );
         }
         if (!identity) {
-          return jsonResponse({ error: '请提供有效的 Firebase 登录凭证。' }, 401, cors);
+          return jsonResponse({ error: '请提供有效的 Cloudflare Auth 登录凭证。' }, 401, cors);
         }
         const member = await store.findActiveMemberByEmail(identity.email);
         if (!member) {
+          ctx.waitUntil(
+            captureBackendEvent(posthogEnv, {
+              event: 'auth_denied_not_allowlisted',
+              distinctId: identity.email,
+              properties: { surface: 'admin-panel', auth_method: identity.authMethod },
+            }).catch(() => undefined),
+          );
           return jsonResponse(
             {
-              error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+              error: `该账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
             },
             403,
             cors,
@@ -542,6 +606,13 @@ export default {
           email: identity.email,
           displayName: identity.displayName || member.displayName,
         });
+        ctx.waitUntil(
+          captureBackendEvent(posthogEnv, {
+            event: 'admin_auth_verified',
+            distinctId: member.email,
+            properties: { role: member.role, auth_method: identity.authMethod },
+          }).catch(() => undefined),
+        );
         return jsonResponse(
           {
             authenticated: true,
@@ -562,7 +633,7 @@ export default {
         return jsonResponse({ ok: true }, 200, cors);
       }
 
-      // ---------- All remaining /api/* routes require Firebase Allowlist ----------
+      // ---------- All remaining /api/* routes require CF Auth Allowlist ----------
       if (!pathname.startsWith('/api/')) {
         return jsonResponse({ error: 'Not Found' }, 404, cors);
       }
@@ -626,6 +697,13 @@ export default {
           store.getSubscriptions(),
           store.getCloudAIConfig(env.GEMINI_API_KEY),
         ]);
+        ctx.waitUntil(
+          captureBackendEvent(posthogEnv, {
+            event: 'feed_loaded',
+            distinctId: member.email,
+            properties: { articles_count: rankedArticles.length, subscriptions_count: subscriptions.length },
+          }).catch(() => undefined),
+        );
         return respondAndTrack({
           userId,
           rankedArticles,
@@ -715,6 +793,13 @@ export default {
         }
         const event = await store.recordReadingEvent({ userId, articleId, eventType });
         if (!event) return jsonResponse({ error: '未找到对应文章。' }, 404, cors);
+        ctx.waitUntil(
+          captureBackendEvent(posthogEnv, {
+            event: `article_${eventType}`,
+            distinctId: member.email,
+            properties: { article_id: articleId, category: event.category },
+          }).catch(() => undefined),
+        );
         return respondAndTrack({
           userId,
           event,
@@ -1141,8 +1226,15 @@ export default {
         const user = await store.addUser({
           displayName: String(body.displayName ?? ''),
           email: String(body.email ?? ''),
-          role: (body.role === 'admin' || body.role === 'editor' ? body.role : 'reader'),
+          role: body.role === 'admin' || body.role === 'editor' ? body.role : 'reader',
         });
+        ctx.waitUntil(
+          captureBackendEvent(posthogEnv, {
+            event: 'admin_member_added',
+            distinctId: member.email,
+            properties: { target_email: user.email, role: user.role },
+          }).catch(() => undefined),
+        );
         return respondAndTrack({ user, users: await store.getUsers() });
       }
 
@@ -1159,8 +1251,16 @@ export default {
         if (member.role !== 'admin') {
           return jsonResponse({ error: '仅系统管理员（admin）可移除成员。' }, 403, cors);
         }
-        const ok = await store.deleteUser(decodeURIComponent(userMatch[1]));
+        const targetId = decodeURIComponent(userMatch[1]);
+        const ok = await store.deleteUser(targetId);
         if (!ok) return jsonResponse({ error: '用户不存在。' }, 404, cors);
+        ctx.waitUntil(
+          captureBackendEvent(posthogEnv, {
+            event: 'admin_member_removed',
+            distinctId: member.email,
+            properties: { target_id: targetId },
+          }).catch(() => undefined),
+        );
         return respondAndTrack({ ok: true, users: await store.getUsers() });
       }
 

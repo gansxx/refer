@@ -1,8 +1,8 @@
 /**
- * Runtime API Base URL, Admin Panel URL, and Authentication Header Management
+ * Runtime API Base URL, CF Auth URL, Admin Panel URL, and Authentication Header Management.
  * Decouples the client app and standalone admin panel from any single origin.
  */
-import { auth } from './firebase';
+import { getFreshCfAccessToken } from './cfAuthClient';
 
 const API_BASE_STORAGE_KEY = 'foliostream_api_base_url_v1';
 const LOCAL_TEST_KEY_SESSION_KEY = 'foliostream_local_test_key_v1';
@@ -14,6 +14,13 @@ export const DEFAULT_API_BASE_URL = (
 export const DEFAULT_ADMIN_PANEL_URL = (
   import.meta.env.VITE_ADMIN_PANEL_URL || 'https://foliostream-admin.tesssuunmao.workers.dev'
 ).replace(/\/+$/, '');
+
+export {
+  DEFAULT_CF_AUTH_URL,
+  getCfAuthUrl,
+  resetCfAuthUrl,
+  setCfAuthUrl,
+} from './cfAuthClient';
 
 let inMemoryLocalTestKey = '';
 
@@ -122,19 +129,9 @@ export function isLocalBackendUrl(url = getApiBaseUrl()): boolean {
   }
 }
 
-export async function getFreshFirebaseIdToken(): Promise<string | null> {
-  const user = auth.currentUser;
-  if (!user) return null;
-  try {
-    return await user.getIdToken();
-  } catch {
-    return null;
-  }
-}
-
 export async function buildAuthHeaders(options?: {
   userId?: string;
-  idToken?: string;
+  accessToken?: string;
   localTestKey?: string;
   includeJsonContentType?: boolean;
   accept?: string;
@@ -155,7 +152,7 @@ export async function buildAuthHeaders(options?: {
     headers['X-Local-Test-Key'] = testKey;
   }
 
-  const token = options?.idToken ?? (await getFreshFirebaseIdToken());
+  const token = options?.accessToken ?? (await getFreshCfAccessToken());
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ServerAdminStore } from './adminStore';
-import { isLocalTestKeyEnabled, verifyLocalTestKey, verifyRs256Signature } from './firebaseAuth';
+import { isLocalTestKeyEnabled, verifyCfAuthJwtLocal, verifyLocalTestKey } from './cfAuth';
+import { normalizeAnalyticsBatch } from './posthogClient';
 
 test('adminStore initializes with owner allowlist only and protects gansxxzhgo@gmail.com', () => {
   const store = new ServerAdminStore({ persistMembersPath: null });
@@ -50,8 +51,8 @@ test('adminStore initializes with owner allowlist only and protects gansxxzhgo@g
 test('local test key bypass works only when explicitly enabled with strong secret', () => {
   const secret = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
   const disabledEnv = {
-    firebaseProjectId: 'online-tree-m6rpq',
-    firebaseWebApiKey: 'test-key',
+    cfAuthUrl: 'https://cf-d1-auth.tesssuunmao.workers.dev',
+    cfAuthJwtIssuer: 'cf-d1-auth',
     adminOwnerEmail: 'gansxxzhgo@gmail.com',
     allowLocalTestKey: false,
     localDevTestKey: secret,
@@ -72,35 +73,85 @@ test('local test key bypass works only when explicitly enabled with strong secre
   assert.equal(okIdentity.authMethod, 'local-test-key');
 });
 
-test('verifyRs256Signature verifies RSA-2048 JWK with standard RSASSA-PKCS1-v1_5 algorithm', async () => {
-  const keyPair = await crypto.subtle.generateKey(
-    {
-      name: 'RSASSA-PKCS1-v1_5',
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: 'SHA-256',
-    },
-    true,
-    ['sign', 'verify'],
-  );
-  const publicJwk = (await crypto.subtle.exportKey('jwk', keyPair.publicKey)) as JsonWebKey;
-  const signingInput = 'eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJzdWIiOiJ1MSJ9';
-  const rawSig = await crypto.subtle.sign(
-    { name: 'RSASSA-PKCS1-v1_5' },
-    keyPair.privateKey,
-    new TextEncoder().encode(signingInput),
-  );
-  const sigB64Url = Buffer.from(rawSig)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
+test('verifyCfAuthJwtLocal validates HS256 token and rejects tampered, expired, or wrong-issuer JWTs', async () => {
+  const secret = 'test-cf-auth-secret-at-least-32-chars-long!';
+  const issuer = 'cf-d1-auth';
+  const b64url = (data: Uint8Array | string) =>
+    Buffer.from(typeof data === 'string' ? data : data)
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
 
-  assert.equal(await verifyRs256Signature(signingInput, sigB64Url, publicJwk), true);
-  assert.equal(
-    await verifyRs256Signature(`${signingInput}tampered`, sigB64Url, publicJwk),
-    false,
+  async function signTestJwt(payload: Record<string, unknown>, keyStr = secret) {
+    const h = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const p = b64url(JSON.stringify(payload));
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(keyStr),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${h}.${p}`));
+    return `${h}.${p}.${b64url(new Uint8Array(sig))}`;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const validJwt = await signTestJwt({
+    sub: 'usr-123',
+    email: 'gansxxzhgo@gmail.com',
+    session_id: 'sess-abc',
+    iss: issuer,
+    iat: now,
+    exp: now + 3600,
+  });
+
+  const verified = await verifyCfAuthJwtLocal(validJwt, secret, issuer);
+  assert.equal(verified.sub, 'usr-123');
+  assert.equal(verified.email, 'gansxxzhgo@gmail.com');
+
+  await assert.rejects(() => verifyCfAuthJwtLocal(validJwt, 'wrong-secret-01234567890123456789', issuer), /签名校验失败/);
+  await assert.rejects(() => verifyCfAuthJwtLocal(validJwt, secret, 'other-issuer'), /签发方/);
+
+  const expiredJwt = await signTestJwt({
+    sub: 'usr-123',
+    email: 'gansxxzhgo@gmail.com',
+    session_id: 'sess-abc',
+    iss: issuer,
+    iat: now - 7200,
+    exp: now - 60,
+  });
+  await assert.rejects(() => verifyCfAuthJwtLocal(expiredJwt, secret, issuer), /过期/);
+});
+
+test('normalizeAnalyticsBatch sanitizes events, blocks prototype keys, and prefers authenticated email', () => {
+  const batch = normalizeAnalyticsBatch(
+    {
+      batch: [
+        {
+          event: 'article_view',
+          distinct_id: 'anon_1',
+          properties: {
+            category: 'AI 前沿',
+            read_minutes: 5,
+            __proto__: { polluted: true },
+          },
+        },
+        {
+          event: 'bad event with spaces!!',
+          distinct_id: 'anon_1',
+        },
+      ],
+    },
+    { authenticatedEmail: 'gansxxzhgo@gmail.com', serviceEnv: 'test' },
   );
+  assert.equal(batch.length, 1);
+  assert.equal(batch[0].event, 'article_view');
+  assert.equal(batch[0].distinct_id, 'gansxxzhgo@gmail.com');
+  assert.equal(batch[0].properties.$lib, 'foliostream');
+  assert.equal(batch[0].properties.service_env, 'test');
+  assert.equal(Object.prototype.hasOwnProperty.call(batch[0].properties, '__proto__'), false);
 });
 
 test('per-user recommendation engine strictly isolates user profiles, events, and read states', () => {

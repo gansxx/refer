@@ -41,12 +41,13 @@ export interface AuthenticatedAdminUser {
   email: string;
   displayName: string;
   role: 'admin' | 'editor' | 'reader';
-  authMethod: 'firebase' | 'local-test-key';
+  authMethod: 'cf-auth' | 'local-test-key';
 }
 
 export interface AdminAuthStatus {
-  authMode?: 'firebase-allowlist';
-  firebaseProjectId?: string;
+  authMode?: 'cf-d1-auth-allowlist';
+  cfAuthUrl?: string;
+  posthogConfigured?: boolean;
   localTestKeyEnabled?: boolean;
   configured: boolean;
   needsSetup: boolean;
@@ -100,7 +101,8 @@ async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<
 export async function checkBackendHealth(): Promise<{
   ok: boolean;
   authMode?: string;
-  firebaseProjectId?: string;
+  cfAuthUrl?: string;
+  posthogConfigured?: boolean;
   localTestKeyEnabled?: boolean;
   geminiConfigured?: boolean;
 }> {
@@ -322,17 +324,17 @@ export async function addFeedSubscriptionOnServer(params: {
 }
 
 // =========================================================================
-// Server Web Admin Console APIs (Firebase Allowlist / Local Test Key)
+// Server Web Admin Console APIs (CF D1 Auth Allowlist / Local Test Key)
 // =========================================================================
 
 export async function fetchAdminAuthStatus(options?: {
-  idToken?: string;
+  accessToken?: string;
   localTestKey?: string;
 }): Promise<AdminAuthStatus> {
   const res = await fetch(buildApiUrl('/api/admin/auth/status'), {
     headers: await buildAuthHeaders({
       includeJsonContentType: false,
-      idToken: options?.idToken,
+      accessToken: options?.accessToken,
       localTestKey: options?.localTestKey,
     }),
   });
@@ -340,17 +342,17 @@ export async function fetchAdminAuthStatus(options?: {
 }
 
 export async function verifyAdminAuth(params: {
-  idToken?: string;
+  accessToken?: string;
   localTestKey?: string;
 }): Promise<{ authenticated: boolean; user: AuthenticatedAdminUser }> {
   const res = await fetch(buildApiUrl('/api/admin/auth/verify'), {
     method: 'POST',
     headers: await buildAuthHeaders({
-      idToken: params.idToken,
+      accessToken: params.accessToken,
       localTestKey: params.localTestKey,
     }),
     body: JSON.stringify({
-      ...(params.idToken ? { idToken: params.idToken } : {}),
+      ...(params.accessToken ? { accessToken: params.accessToken } : {}),
       ...(params.localTestKey ? { localTestKey: params.localTestKey } : {}),
     }),
   });

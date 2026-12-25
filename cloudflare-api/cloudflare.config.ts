@@ -11,8 +11,12 @@ export default defineConfig({
         id: '3954f03d-f5de-407c-91ec-5283c027f85e',
         name: 'foliostream-db',
       }),
-      FIREBASE_PROJECT_ID: bindings.text('online-tree-m6rpq'),
-      FIREBASE_WEB_API_KEY: bindings.text('AIzaSyCONzls8xXITqIgZB7_jfRVMAUxC9WlAb0'),
+      CF_AUTH_SERVICE: bindings.worker({
+        worker: 'cf-d1-auth',
+      }),
+      CF_AUTH_URL: bindings.text('https://cf-d1-auth.tesssuunmao.workers.dev'),
+      CF_AUTH_JWT_ISSUER: bindings.text('cf-d1-auth'),
+      POSTHOG_URL: bindings.text('https://posthog-web-analytics-154630058653.us-central1.run.app'),
       ADMIN_OWNER_EMAIL: bindings.text('gansxxzhgo@gmail.com'),
       ALLOW_LOCAL_TEST_KEY: bindings.text('false'),
       ALLOWED_ORIGINS: bindings.text(

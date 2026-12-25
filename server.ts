@@ -18,12 +18,17 @@ import {
 import { DEFAULT_ADMIN_USER_ID, paginateList, ServerAdminStore } from './server/adminStore.ts';
 import {
   authenticateRequest,
-  getFirebaseAuthEnvFromProcess,
+  getCfAuthEnvFromProcess,
   isLocalTestKeyEnabled,
-  verifyFirebaseIdToken,
+  verifyCfAuthAccessToken,
   verifyLocalTestKey,
   type VerifiedIdentity,
-} from './server/firebaseAuth.ts';
+} from './server/cfAuth.ts';
+import {
+  forwardEventsToPostHog,
+  getPostHogEnvFromProcess,
+  normalizeAnalyticsBatch,
+} from './server/posthogClient.ts';
 import { classifyApiTrafficCategory, ServerTrafficTracker } from './server/trafficTracker.ts';
 import type { ManagedUser } from './src/types.ts';
 import type {
@@ -283,7 +288,7 @@ async function resolveAuthenticatedMember(req: Request): Promise<
   | { ok: true; identity: VerifiedIdentity; member: ManagedUser }
   | { ok: false; status: 401 | 403; error: string }
 > {
-  const authEnv = getFirebaseAuthEnvFromProcess();
+  const authEnv = getCfAuthEnvFromProcess();
   const localTestKey =
     typeof req.headers['x-local-test-key'] === 'string' ? req.headers['x-local-test-key'] : undefined;
   const authorization =
@@ -304,7 +309,7 @@ async function resolveAuthenticatedMember(req: Request): Promise<
     return {
       ok: false,
       status: 401,
-      error: '请先使用已授权的 Firebase 账号登录。',
+      error: '请先使用已授权的 Cloudflare Auth 账号登录。',
     };
   }
 
@@ -313,7 +318,7 @@ async function resolveAuthenticatedMember(req: Request): Promise<
     return {
       ok: false,
       status: 403,
-      error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+      error: `该账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
     };
   }
 
@@ -932,11 +937,12 @@ async function startServer() {
     next();
   });
 
-  // Require Firebase Allowlist (or local test key) for all protected /api routes
+  // Require CF Auth Allowlist (or local test key) for all protected /api routes
   app.use('/api', (req, res, next) => {
     const pathname = req.originalUrl.split('?')[0];
     if (
       pathname === '/api/health' ||
+      pathname === '/api/analytics/capture' ||
       pathname === '/api/admin/auth/status' ||
       pathname === '/api/admin/auth/verify' ||
       pathname === '/api/admin/auth/logout'
@@ -1011,15 +1017,38 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     const cloudCfg = adminStore.getCloudAIConfig();
     const scheduler = adminStore.getSchedulerConfig();
-    const authEnv = getFirebaseAuthEnvFromProcess();
+    const authEnv = getCfAuthEnvFromProcess();
+    const posthogEnv = getPostHogEnvFromProcess();
     res.json({
       ok: true,
       architecture: 'client-server-decoupled',
-      authMode: 'firebase-allowlist',
-      firebaseProjectId: authEnv.firebaseProjectId,
+      authMode: 'cf-d1-auth-allowlist',
+      cfAuthUrl: authEnv.cfAuthUrl,
+      posthogUrl: posthogEnv.posthogUrl,
+      posthogConfigured: Boolean(posthogEnv.posthogIngestApiKey),
       localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
       geminiConfigured: cloudCfg.apiKeyConfigured,
       schedulerEnabled: scheduler.enabled,
+    });
+  });
+
+  app.post('/api/analytics/capture', async (req, res) => {
+    const posthogEnv = getPostHogEnvFromProcess();
+    let authedEmail: string | undefined;
+    const authRes = await resolveAuthenticatedMember(req);
+    if (authRes.ok) authedEmail = authRes.member.email;
+    const events = normalizeAnalyticsBatch(req.body, {
+      authenticatedEmail: authedEmail,
+      serviceEnv: posthogEnv.serviceEnv,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    const forwarded = await forwardEventsToPostHog(events, posthogEnv);
+    res.status(forwarded.ok ? 200 : 502).json({
+      ok: forwarded.ok,
+      received: events.length,
+      forwarded: forwarded.forwarded,
+      posthogStatus: forwarded.status,
+      ...(forwarded.error ? { error: forwarded.error } : {}),
     });
   });
 
@@ -1830,20 +1859,22 @@ async function startServer() {
   });
 
   // =========================================================================
-  // DECOUPLED SERVER WEB ADMIN PANEL APIs (Protected by Firebase Allowlist)
+  // DECOUPLED SERVER WEB ADMIN PANEL APIs (Protected by CF D1 Auth Allowlist)
   // =========================================================================
 
   app.get('/api/admin/auth/status', async (req, res) => {
-    const authEnv = getFirebaseAuthEnvFromProcess();
+    const authEnv = getCfAuthEnvFromProcess();
+    const posthogEnv = getPostHogEnvFromProcess();
     const result = await resolveAuthenticatedMember(req);
     const hasAdminRole = result.ok && (result.member.role === 'admin' || result.member.role === 'editor');
     res.json({
-      authMode: 'firebase-allowlist',
-      firebaseProjectId: authEnv.firebaseProjectId,
+      authMode: 'cf-d1-auth-allowlist',
+      cfAuthUrl: authEnv.cfAuthUrl,
+      posthogConfigured: Boolean(posthogEnv.posthogIngestApiKey),
       localTestKeyEnabled: isLocalTestKeyEnabled(authEnv),
       configured: true,
       needsSetup: false,
-      source: 'firebase',
+      source: 'cf-d1-auth',
       authenticated: hasAdminRole,
       user: result.ok
         ? {
@@ -1858,11 +1889,13 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/verify', async (req, res) => {
-    const authEnv = getFirebaseAuthEnvFromProcess();
-    const idToken =
-      typeof req.body?.idToken === 'string' && req.body.idToken.trim()
-        ? req.body.idToken.trim()
-        : extractBearerToken(req);
+    const authEnv = getCfAuthEnvFromProcess();
+    const accessToken =
+      typeof req.body?.accessToken === 'string' && req.body.accessToken.trim()
+        ? req.body.accessToken.trim()
+        : typeof req.body?.idToken === 'string' && req.body.idToken.trim()
+          ? req.body.idToken.trim()
+          : extractBearerToken(req);
     const localTestKey =
       typeof req.body?.localTestKey === 'string' && req.body.localTestKey.trim()
         ? req.body.localTestKey.trim()
@@ -1874,34 +1907,34 @@ async function startServer() {
     try {
       if (localTestKey) {
         identity = verifyLocalTestKey(localTestKey, authEnv);
-        if (!identity && !idToken) {
+        if (!identity && !accessToken) {
           res.status(401).json({
             error: isLocalTestKeyEnabled(authEnv)
               ? '本地测试通信密钥不正确。'
-              : '服务端未启用本地测试通信密钥，请使用已授权的 Firebase 账号登录。',
+              : '服务端未启用本地测试通信密钥，请使用已授权的 Cloudflare Auth 账号登录。',
           });
           return;
         }
       }
-      if (!identity && idToken) {
-        identity = await verifyFirebaseIdToken(idToken, authEnv);
+      if (!identity && accessToken) {
+        identity = await verifyCfAuthAccessToken(accessToken, authEnv);
       }
     } catch (err) {
       res.status(401).json({
-        error: err instanceof Error ? err.message : 'Firebase 身份验证失败。',
+        error: err instanceof Error ? err.message : 'CF Auth 身份验证失败。',
       });
       return;
     }
 
     if (!identity) {
-      res.status(401).json({ error: '请提供有效的 Firebase 登录凭证。' });
+      res.status(401).json({ error: '请提供有效的 Cloudflare Auth 登录凭证。' });
       return;
     }
 
     const member = adminStore.findActiveMemberByEmail(identity.email);
     if (!member) {
       res.status(403).json({
-        error: `该 Firebase 账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
+        error: `该账号（${identity.email}）尚未加入服务端可访问成员列表，请联系管理员添加。`,
       });
       return;
     }

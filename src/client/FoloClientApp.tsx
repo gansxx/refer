@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  onCfAuthStateChange,
+  signOutFromCfAuth,
+  type CfAuthUser,
+} from '../lib/cfAuthClient';
+import {
+  identifyUser,
+  initAnalytics,
+  resetAnalyticsIdentity,
+  trackEvent,
+} from '../lib/analytics';
 import {
   ArrowDown,
   ArrowRight,
@@ -70,12 +80,6 @@ import {
   clearOfflineCache,
   loadOfflineCache,
 } from './offlineCacheStore';
-import {
-  auth,
-  saveArticleStateToCloud,
-  signInWithGoogle,
-  signOutUser,
-} from '../lib/firebase';
 import { FoloReaderSheet } from './FoloReaderSheet';
 import { LiteRTLMSettingsPanel } from './LiteRTLMSettingsPanel';
 import { TagCloudBar } from './TagCloudBar';
@@ -206,7 +210,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   const lastRefreshAtRef = useRef<number>(0);
 
   // Per-User Identity (Firebase UID when signed in, or owner default)
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<CfAuthUser | null>(null);
   const [activeUserId, setActiveUserId] = useState<string>(DEFAULT_USER_ID);
   const [authLoading, setAuthLoading] = useState(false);
 
@@ -447,18 +451,26 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   };
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
+    const isAndroid = Boolean((window as Window & { AndroidUpdater?: unknown }).AndroidUpdater);
+    initAnalytics(isAndroid ? 'client-android' : 'client-web');
+    const unsub = onCfAuthStateChange((nextUser) => {
       setUser(nextUser);
       if (nextUser) {
-        const uid = nextUser.email === 'gansxxzhgo@gmail.com' ? DEFAULT_USER_ID : nextUser.uid;
+        const uid = nextUser.email.toLowerCase() === 'gansxxzhgo@gmail.com' ? DEFAULT_USER_ID : nextUser.id;
+        const displayName =
+          typeof nextUser.user_metadata?.full_name === 'string'
+            ? nextUser.user_metadata.full_name
+            : nextUser.email;
         setActiveUserId(uid);
+        identifyUser(nextUser.email, { display_name: displayName, surface: isAndroid ? 'client-android' : 'client-web' });
         void syncClientUserToServer({
           id: uid,
-          displayName: nextUser.displayName || '客户端读者',
-          email: nextUser.email || '',
+          displayName,
+          email: nextUser.email,
         }).catch(() => undefined);
         void loadFeedFromServer(uid);
       } else {
+        resetAnalyticsIdentity();
         setActiveUserId(DEFAULT_USER_ID);
       }
     });
@@ -549,7 +561,8 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   const reportEvent = useCallback(
     async (article: Article, eventType: InteractionType) => {
       try {
-        const res = await postClientEvent(article.id, eventType, activeUserId);
+        trackEvent('article_' + eventType, { article_id: article.id, category: article.category });
+      const res = await postClientEvent(article.id, eventType, activeUserId);
         // Merge safely so an in-flight/earlier event response can NEVER revert freshly fetched full text
         setRankedArticles((prev) => mergeRankedArticlesSafely(prev, res.rankedArticles));
       } catch {
@@ -626,9 +639,6 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
         }),
       );
       void reportEvent(article, 'bookmark');
-      if (user) {
-        void saveArticleStateToCloud(user, latestForCloud, 'feedback').catch(() => undefined);
-      }
     },
     [reportEvent, user],
   );
@@ -644,9 +654,6 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
         }),
       );
       void reportEvent(article, 'like');
-      if (user) {
-        void saveArticleStateToCloud(user, latestForCloud, 'feedback').catch(() => undefined);
-      }
     },
     [reportEvent, user],
   );
@@ -800,9 +807,6 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
         );
         // Silently cache updated article & summary in the background
         setOfflineCache((prev) => cacheArticleOffline(latestMerged, prev));
-        if (user) {
-          void saveArticleStateToCloud(user, latestMerged, 'summary').catch(() => undefined);
-        }
       } catch (err) {
         setSummaryError(err instanceof Error ? err.message : '生成摘要失败，请检查模型配置。');
       } finally {
@@ -918,12 +922,15 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
     }
   };
 
-  const handleSignIn = async () => {
+  const handleSignIn = () => {
+    setBottomTab('settings');
+  };
+
+  const handleSignOut = async () => {
     setAuthLoading(true);
     try {
-      await signInWithGoogle();
-    } catch {
-      // User dismissed popup
+      trackEvent('client_logout');
+      await signOutFromCfAuth();
     } finally {
       setAuthLoading(false);
     }
@@ -1106,11 +1113,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                 : 'bg-slate-100 border-slate-200 text-slate-900'
             }`}
           >
-            {user?.photoURL ? (
-              <img src={user.photoURL} alt="用户头像" className="w-full h-full object-cover" />
-            ) : (
-              <span>{user?.displayName?.slice(0, 1) || '墨'}</span>
-            )}
+            <span>{(typeof user?.user_metadata?.full_name === 'string' && user.user_metadata.full_name.slice(0, 1)) || user?.email?.slice(0, 1)?.toUpperCase() || '墨'}</span>
           </button>
 
           {/* Center Title Dropdown ("文章 ⌄") */}
@@ -1994,8 +1997,8 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
               user={user}
               activeUserId={activeUserId}
               authLoading={authLoading}
-              onSignIn={() => void handleSignIn()}
-              onSignOut={() => void signOutUser()}
+              onSignIn={handleSignIn}
+              onSignOut={() => void handleSignOut()}
               onOpenAdminConsole={onOpenAdminConsole}
               cloudApiConfigured={cloudPolicy.apiKeyConfigured}
             />
