@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ServerAdminStore } from './adminStore';
-import { isLocalTestKeyEnabled, verifyLocalTestKey } from './firebaseAuth';
+import { isLocalTestKeyEnabled, verifyLocalTestKey, verifyRs256Signature } from './firebaseAuth';
 
 test('adminStore initializes with owner allowlist only and protects gansxxzhgo@gmail.com', () => {
   const store = new ServerAdminStore({ persistMembersPath: null });
@@ -70,6 +70,37 @@ test('local test key bypass works only when explicitly enabled with strong secre
   assert.ok(okIdentity);
   assert.equal(okIdentity.email, 'gansxxzhgo@gmail.com');
   assert.equal(okIdentity.authMethod, 'local-test-key');
+});
+
+test('verifyRs256Signature verifies RSA-2048 JWK with standard RSASSA-PKCS1-v1_5 algorithm', async () => {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  );
+  const publicJwk = (await crypto.subtle.exportKey('jwk', keyPair.publicKey)) as JsonWebKey;
+  const signingInput = 'eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJzdWIiOiJ1MSJ9';
+  const rawSig = await crypto.subtle.sign(
+    { name: 'RSASSA-PKCS1-v1_5' },
+    keyPair.privateKey,
+    new TextEncoder().encode(signingInput),
+  );
+  const sigB64Url = Buffer.from(rawSig)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  assert.equal(await verifyRs256Signature(signingInput, sigB64Url, publicJwk), true);
+  assert.equal(
+    await verifyRs256Signature(`${signingInput}tampered`, sigB64Url, publicJwk),
+    false,
+  );
 });
 
 test('per-user recommendation engine strictly isolates user profiles, events, and read states', () => {

@@ -135,6 +135,34 @@ interface FirebaseJwtPayload {
   name?: string;
 }
 
+export async function verifyRs256Signature(
+  signingInput: string,
+  signatureB64: string,
+  jwk: JsonWebKey,
+): Promise<boolean> {
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+
+  const enc = new TextEncoder();
+  const rawInput = enc.encode(signingInput);
+  const dataBuffer = new ArrayBuffer(rawInput.byteLength);
+  const dataBytes = new Uint8Array(dataBuffer);
+  dataBytes.set(rawInput);
+
+  const sigBytes = base64UrlDecode(signatureB64);
+  return await crypto.subtle.verify(
+    { name: 'RSASSA-PKCS1-v1_5' },
+    cryptoKey,
+    sigBytes,
+    dataBytes,
+  );
+}
+
 export async function verifyFirebaseIdToken(
   idToken: string,
   env: FirebaseAuthEnv,
@@ -174,27 +202,10 @@ export async function verifyFirebaseIdToken(
     throw new Error('未找到匹配的 Firebase 签名公钥。');
   }
 
-  const cryptoKey = await crypto.subtle.importKey(
-    'jwk',
+  const valid = await verifyRs256Signature(
+    `${headerB64}.${payloadB64}`,
+    signatureB64,
     jwk as JsonWebKey,
-    { name: 'RSASSA-PKCS1_5', hash: 'SHA-256' },
-    false,
-    ['verify'],
-  );
-
-  const signingInputStr = `${headerB64}.${payloadB64}`;
-  const enc = new TextEncoder();
-  const rawInput = enc.encode(signingInputStr);
-  const dataBuffer = new ArrayBuffer(rawInput.byteLength);
-  const dataBytes = new Uint8Array(dataBuffer);
-  dataBytes.set(rawInput);
-
-  const sigBytes = base64UrlDecode(signatureB64);
-  const valid = await crypto.subtle.verify(
-    { name: 'RSASSA-PKCS1_5' },
-    cryptoKey,
-    sigBytes,
-    dataBytes,
   );
   if (!valid) {
     throw new Error('Firebase ID Token 签名校验失败。');
