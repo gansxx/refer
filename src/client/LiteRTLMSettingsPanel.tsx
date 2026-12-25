@@ -1,5 +1,15 @@
-import React, { useState } from 'react';
-import { getCfAuthUrl, resetCfAuthUrl, setCfAuthUrl, signInWithCfPassword, signUpWithCfAuth, type CfAuthUser } from '../lib/cfAuthClient';
+import React, { useEffect, useState } from 'react';
+import {
+  fetchCfAuthSettings,
+  getCfAuthUrl,
+  resetCfAuthUrl,
+  setCfAuthUrl,
+  signInWithCfGoogle,
+  signInWithCfPassword,
+  signUpWithCfAuth,
+  type CfAuthSettings,
+  type CfAuthUser,
+} from '../lib/cfAuthClient';
 import {
   CheckCircle2,
   ChevronDown,
@@ -88,6 +98,23 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   const [emailLoginLoading, setEmailLoginLoading] = useState(false);
   const [cfAuthUrlInput, setCfAuthUrlInput] = useState(() => getCfAuthUrl());
   const [cfAuthMode, setCfAuthMode] = useState<'login' | 'signup'>('login');
+  const [cfAuthSettings, setCfAuthSettings] = useState<CfAuthSettings | null>(null);
+  const [googleLoginLoading, setGoogleLoginLoading] = useState(false);
+
+  useEffect(() => {
+    void fetchCfAuthSettings().then(setCfAuthSettings).catch(() => undefined);
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setGoogleLoginLoading(true);
+    setBackendStatusMsg(null);
+    try {
+      await signInWithCfGoogle();
+    } catch (err) {
+      setBackendStatusMsg(err instanceof Error ? err.message : '发起 Google 登录失败');
+      setGoogleLoginLoading(false);
+    }
+  };
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
   const [latestReleaseUrl, setLatestReleaseUrl] = useState<string | null>(null);
@@ -680,13 +707,32 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
             </div>
 
             {!user && (
-              <div className="space-y-2 pt-1">
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={googleLoginLoading}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="w-full h-10 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+                    <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                    <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                    <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                    <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                  </svg>
+                  <span>{googleLoginLoading ? '正在跳转 Google...' : '使用 Google 账号直接登录'}</span>
+                </button>
+                {cfAuthSettings && !cfAuthSettings.googleEnabled && (
+                  <p className="text-[11px] text-amber-500">
+                    提示：当前 CF Auth 尚未配置 Google OAuth 凭证（回调：{cfAuthSettings.googleRedirectUri}），可先展开下方使用邮箱密码登录。
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowEmailLogin((v) => !v)}
                   className={`text-xs underline underline-offset-2 ${mutedText}`}
                 >
-                  {showEmailLogin ? '收起 CF Auth 登录 / 注册' : '使用 Cloudflare Auth 账号登录 / 注册'}
+                  {showEmailLogin ? '收起 CF Auth 邮箱登录 / 注册' : '或使用 Cloudflare Auth 邮箱登录 / 注册'}
                 </button>
                 {showEmailLogin && (
                   <div className="space-y-2">

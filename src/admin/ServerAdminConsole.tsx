@@ -95,13 +95,17 @@ import {
   setLocalTestKey,
 } from '../lib/apiConfig';
 import {
+  fetchCfAuthSettings,
   getCfAuthUrl,
+  handleCfOAuthCallback,
   onCfAuthStateChange,
   resetCfAuthUrl,
   setCfAuthUrl,
+  signInWithCfGoogle,
   signInWithCfPassword,
   signOutFromCfAuth,
   signUpWithCfAuth,
+  type CfAuthSettings,
 } from '../lib/cfAuthClient';
 import {
   identifyUser,
@@ -171,6 +175,7 @@ export const ServerAdminConsole: React.FC<Props> = ({
   const [sessionActive, setSessionActive] = useState(false);
   const adminToken = sessionActive ? 'cf-auth-session' : null;
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [cfAuthSettings, setCfAuthSettings] = useState<CfAuthSettings | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [submittingAuth, setSubmittingAuth] = useState(false);
@@ -590,14 +595,67 @@ export const ServerAdminConsole: React.FC<Props> = ({
 
   useEffect(() => {
     initAnalytics('admin-panel');
+    void fetchCfAuthSettings().then(setCfAuthSettings).catch(() => undefined);
+
+    let active = true;
+    const init = async () => {
+      const cb = await handleCfOAuthCallback();
+      if (!active) return;
+      if (cb.handled) {
+        if (cb.error) {
+          setAuthError(cb.error);
+          setCheckingAuth(false);
+          return;
+        }
+        if (cb.session?.access_token) {
+          try {
+            const verified = await verifyAdminAuth({ accessToken: cb.session.access_token });
+            identifyUser(verified.user.email, { role: verified.user.role, auth_method: 'cf-auth-google' });
+            trackEvent('admin_login_succeeded', { auth_method: 'cf-auth-google' });
+            setAuthStatus((prev) => ({
+              ...(prev ?? { configured: true, needsSetup: false, source: 'cf-d1-auth' }),
+              authenticated: true,
+              user: verified.user,
+            }));
+            setSessionActive(true);
+            onAdminTokenChange?.('cf-auth-session');
+            await loadOverview('cf-auth-session', targetUserId);
+            setCheckingAuth(false);
+            return;
+          } catch (err) {
+            setAuthError(err instanceof Error ? err.message : 'Google 账号管理权限验证失败。');
+            setCheckingAuth(false);
+            return;
+          }
+        }
+      }
+      await refreshAuthAndOverview();
+    };
+
+    void init();
+
     const unsub = onCfAuthStateChange((cfUser) => {
       if (cfUser?.email) {
         identifyUser(cfUser.email, { role: 'admin_candidate', surface: 'admin-panel' });
       }
       void refreshAuthAndOverview();
     });
-    return () => unsub();
-  }, [refreshAuthAndOverview]);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [loadOverview, onAdminTokenChange, refreshAuthAndOverview, targetUserId]);
+
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      await signInWithCfGoogle();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '发起 Google 登录失败。');
+      setSubmittingAuth(false);
+    }
+  };
 
   const handleSaveServerUrl = async () => {
     setAuthError(null);
@@ -1203,6 +1261,32 @@ export const ServerAdminConsole: React.FC<Props> = ({
           </div>
 
           <div className="space-y-3">
+            <button
+              type="button"
+              disabled={submittingAuth}
+              onClick={() => void handleGoogleLogin()}
+              className="w-full h-11 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-sm font-semibold text-slate-900 transition-colors disabled:opacity-50 flex items-center justify-center gap-2.5 shadow-xs"
+            >
+              <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+              </svg>
+              <span>使用 Google 账号直接登录</span>
+            </button>
+            {cfAuthSettings && !cfAuthSettings.googleEnabled && (
+              <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                当前 CF Auth 实例尚未配置 Google OAuth 凭证（回调 URI：<span className="font-mono break-all">{cfAuthSettings.googleRedirectUri}</span>），请先在下方使用邮箱密码登录。
+              </p>
+            )}
+
+            <div className="flex items-center gap-2 text-[11px] text-slate-400">
+              <div className="flex-1 h-px bg-slate-200" />
+              <span>或使用邮箱密码登录</span>
+              <div className="flex-1 h-px bg-slate-200" />
+            </div>
+
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100">
               <button
                 type="button"

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  handleCfOAuthCallback,
   onCfAuthStateChange,
   signOutFromCfAuth,
   type CfAuthUser,
@@ -453,6 +454,11 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   useEffect(() => {
     const isAndroid = Boolean((window as Window & { AndroidUpdater?: unknown }).AndroidUpdater);
     initAnalytics(isAndroid ? 'client-android' : 'client-web');
+    void handleCfOAuthCallback().then((cb) => {
+      if (cb.handled && cb.error) {
+        setFeedError(cb.error);
+      }
+    });
     const unsub = onCfAuthStateChange((nextUser) => {
       setUser(nextUser);
       if (nextUser) {

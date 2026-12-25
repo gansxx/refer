@@ -26,6 +26,13 @@ export interface CfAuthSession {
 
 const CF_AUTH_URL_STORAGE_KEY = 'foliostream_cf_auth_url_v1';
 const CF_AUTH_SESSION_STORAGE_KEY = 'foliostream_cf_auth_session_v1';
+const CF_AUTH_PKCE_STORAGE_KEY = 'foliostream_cf_auth_pkce_v1';
+
+export interface CfAuthSettings {
+  googleEnabled: boolean;
+  emailEnabled: boolean;
+  googleRedirectUri: string;
+}
 
 export const DEFAULT_CF_AUTH_URL = (
   import.meta.env.VITE_CF_AUTH_URL || 'https://cf-d1-auth.tesssuunmao.workers.dev'
@@ -36,6 +43,79 @@ type AuthListener = (user: CfAuthUser | null, session: CfAuthSession | null) => 
 const listeners = new Set<AuthListener>();
 let memorySession: CfAuthSession | null = null;
 let inflightRefresh: Promise<CfAuthSession | null> | null = null;
+const inflightCallbacks = new Map<string, Promise<{ handled: boolean; session: CfAuthSession | null; error: string | null }>>();
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function generatePkceVerifier(byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export async function computePkceChallengeS256(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+function savePkceVerifier(verifier: string): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(CF_AUTH_PKCE_STORAGE_KEY, verifier);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CF_AUTH_PKCE_STORAGE_KEY, verifier);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function readPkceVerifier(): string | undefined {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const val = sessionStorage.getItem(CF_AUTH_PKCE_STORAGE_KEY);
+      if (val) return val;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(CF_AUTH_PKCE_STORAGE_KEY) || undefined;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function clearPkceVerifier(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(CF_AUTH_PKCE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(CF_AUTH_PKCE_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 function normalizeUrl(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -263,4 +343,140 @@ export async function signOutFromCfAuth(): Promise<void> {
     }).catch(() => undefined);
   }
   persistSession(null);
+}
+
+export async function fetchCfAuthSettings(fetcher: typeof fetch = fetch): Promise<CfAuthSettings> {
+  const baseUrl = getCfAuthUrl();
+  try {
+    const res = await fetcher(`${baseUrl}/auth/v1/settings`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      external?: { google?: boolean; email?: boolean };
+      google_oauth_redirect_uri?: string;
+    };
+    return {
+      googleEnabled: Boolean(data.external?.google),
+      emailEnabled: data.external?.email !== false,
+      googleRedirectUri: data.google_oauth_redirect_uri || `${baseUrl}/auth/v1/callback`,
+    };
+  } catch {
+    return {
+      googleEnabled: false,
+      emailEnabled: true,
+      googleRedirectUri: `${baseUrl}/auth/v1/callback`,
+    };
+  }
+}
+
+export async function signInWithCfGoogle(options?: {
+  redirectTo?: string;
+  skipBrowserRedirect?: boolean;
+}): Promise<{ url: string }> {
+  const verifier = generatePkceVerifier(32);
+  const challenge = await computePkceChallengeS256(verifier);
+  savePkceVerifier(verifier);
+
+  const isAndroid =
+    typeof window !== 'undefined' &&
+    Boolean((window as Window & { AndroidUpdater?: unknown }).AndroidUpdater);
+  const defaultRedirect = isAndroid
+    ? 'foliostream://auth/callback'
+    : typeof window !== 'undefined' && window.location
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://foliostream-admin.tesssuunmao.workers.dev/';
+
+  const authorizeUrl = new URL(`${getCfAuthUrl()}/auth/v1/authorize`);
+  authorizeUrl.searchParams.set('provider', 'google');
+  authorizeUrl.searchParams.set('code_challenge', challenge);
+  authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+  authorizeUrl.searchParams.set('redirect_to', options?.redirectTo || defaultRedirect);
+
+  const finalUrl = authorizeUrl.toString();
+  if (!options?.skipBrowserRedirect && typeof window !== 'undefined' && window.location) {
+    window.location.assign(finalUrl);
+  }
+  return { url: finalUrl };
+}
+
+export async function handleCfOAuthCallback(
+  currentUrl?: string,
+  fetcher: typeof fetch = fetch,
+): Promise<{ handled: boolean; session: CfAuthSession | null; error: string | null }> {
+  const rawUrl =
+    currentUrl ??
+    (typeof window !== 'undefined' && window.location ? window.location.href : '');
+  if (!rawUrl) {
+    return { handled: false, session: null, error: null };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { handled: false, session: null, error: null };
+  }
+
+  const errParam = parsed.searchParams.get('error');
+  const errDesc = parsed.searchParams.get('error_description');
+  const code = parsed.searchParams.get('code');
+  if (!errParam && !code) {
+    return { handled: false, session: null, error: null };
+  }
+
+  if (typeof window !== 'undefined' && window.history?.replaceState && !currentUrl) {
+    const cleaned = new URL(window.location.href);
+    cleaned.searchParams.delete('code');
+    cleaned.searchParams.delete('error');
+    cleaned.searchParams.delete('error_description');
+    window.history.replaceState({}, document.title, cleaned.toString());
+  }
+
+  if (errParam) {
+    clearPkceVerifier();
+    return {
+      handled: true,
+      session: null,
+      error: errDesc || `Google 登录失败：${errParam}`,
+    };
+  }
+
+  const key = code!;
+  const existing = inflightCallbacks.get(key);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const verifier = readPkceVerifier();
+      clearPkceVerifier();
+      const res = await fetcher(`${getCfAuthUrl()}/auth/v1/token?grant_type=pkce`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          auth_code: key,
+          ...(verifier ? { code_verifier: verifier } : {}),
+        }),
+      });
+      const session = await parseAuthJson<CfAuthSession>(res, 'Google OAuth 授权码交换失败，请重试。');
+      persistSession(session);
+      return { handled: true, session, error: null };
+    } catch (err) {
+      return {
+        handled: true,
+        session: null,
+        error: err instanceof Error ? err.message : 'Google OAuth 登录失败，请重试。',
+      };
+    }
+  })();
+
+  inflightCallbacks.set(key, task);
+  try {
+    return await task;
+  } finally {
+    setTimeout(() => inflightCallbacks.delete(key), 2000);
+  }
 }

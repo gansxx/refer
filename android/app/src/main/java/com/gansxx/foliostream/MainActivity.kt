@@ -169,8 +169,18 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
-            webView.loadUrl(AppUrlPolicy.START_URL)
+            val callbackUrl = AppUrlPolicy.resolveAuthCallbackUrl(intent?.dataString)
+            webView.loadUrl(callbackUrl ?: AppUrlPolicy.START_URL)
             maybeCheckForUpdatesOnLaunch()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val callbackUrl = AppUrlPolicy.resolveAuthCallbackUrl(intent.dataString)
+        if (callbackUrl != null) {
+            webView.loadUrl(callbackUrl)
         }
     }
 

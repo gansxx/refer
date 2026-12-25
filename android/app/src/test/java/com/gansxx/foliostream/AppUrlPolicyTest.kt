@@ -1,6 +1,8 @@
 package com.gansxx.foliostream
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,5 +37,19 @@ class AppUrlPolicyTest {
 
         assertFalse(AppUrlPolicy.shouldOpenExternally(AppUrlPolicy.START_URL))
         assertFalse(AppUrlPolicy.shouldOpenExternally("https://appassets.androidplatform.net/admin"))
+    }
+
+    @Test
+    fun authCallbackDeepLinkResolvesOnlyAllowedParams() {
+        assertEquals(
+            "https://appassets.androidplatform.net/index.html?code=abc123",
+            AppUrlPolicy.resolveAuthCallbackUrl("foliostream://auth/callback?code=abc123&extra=evil"),
+        )
+        assertEquals(
+            "https://appassets.androidplatform.net/index.html?error=access_denied&error_description=User+cancelled",
+            AppUrlPolicy.resolveAuthCallbackUrl("foliostream://auth/callback?error=access_denied&error_description=User%20cancelled"),
+        )
+        assertNull(AppUrlPolicy.resolveAuthCallbackUrl("https://evil.example/auth/callback?code=abc"))
+        assertNull(AppUrlPolicy.resolveAuthCallbackUrl("foliostream://other/path?code=abc"))
     }
 }
