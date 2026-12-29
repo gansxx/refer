@@ -16,6 +16,7 @@ import {
   resolveSocialOrVideoFeedUrl,
 } from './src/lib/feedParser.ts';
 import { DEFAULT_ADMIN_USER_ID, paginateList, ServerAdminStore } from './server/adminStore.ts';
+import { computeDelayUntilNextRunMs } from './server/schedulerPolicy.ts';
 import {
   authenticateRequest,
   getCfAuthEnvFromProcess,
@@ -25,9 +26,13 @@ import {
   type VerifiedIdentity,
 } from './server/cfAuth.ts';
 import {
+  DEFAULT_SURVEY_APP_ID,
+  fetchActiveSurveysFromPostHog,
   forwardEventsToPostHog,
   getPostHogEnvFromProcess,
   normalizeAnalyticsBatch,
+  normalizeSurveySubmission,
+  submitSurveyResponseToPostHog,
 } from './server/posthogClient.ts';
 import { classifyApiTrafficCategory, ServerTrafficTracker } from './server/trafficTracker.ts';
 import type { ManagedUser } from './src/types.ts';
@@ -898,16 +903,20 @@ async function runScheduledFetchCycle(trigger: 'scheduled' | 'manual') {
 
 function syncSchedulerTimer(): void {
   if (schedulerTimer) {
-    clearInterval(schedulerTimer);
+    clearTimeout(schedulerTimer);
     schedulerTimer = null;
   }
   const cfg = adminStore.getSchedulerConfig();
-  if (cfg.enabled) {
-    const ms = Math.max(5, cfg.intervalMinutes) * 60_000;
-    schedulerTimer = setInterval(() => {
-      void runScheduledFetchCycle('scheduled');
-    }, ms);
+  const delayMs = computeDelayUntilNextRunMs(cfg, Date.now());
+  if (delayMs === null) {
+    return;
   }
+  schedulerTimer = setTimeout(() => {
+    schedulerTimer = null;
+    void runScheduledFetchCycle('scheduled').finally(() => {
+      syncSchedulerTimer();
+    });
+  }, delayMs);
 }
 
 async function startServer() {
@@ -925,7 +934,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type,Authorization,X-User-Id,X-Local-Test-Key',
+        'Content-Type,Authorization,X-User-Id,X-Local-Test-Key,X-Project-Id',
       );
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -943,6 +952,8 @@ async function startServer() {
     if (
       pathname === '/api/health' ||
       pathname === '/api/analytics/capture' ||
+      pathname === '/api/analytics/surveys/active' ||
+      pathname === '/api/analytics/surveys/responses' ||
       pathname === '/api/admin/auth/status' ||
       pathname === '/api/admin/auth/verify' ||
       pathname === '/api/admin/auth/logout'
@@ -1047,6 +1058,52 @@ async function startServer() {
       ok: forwarded.ok,
       received: events.length,
       forwarded: forwarded.forwarded,
+      posthogStatus: forwarded.status,
+      ...(forwarded.error ? { error: forwarded.error } : {}),
+    });
+  });
+
+  app.get('/api/analytics/surveys/active', async (req, res) => {
+    const posthogEnv = getPostHogEnvFromProcess();
+    const rawAppId = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : '';
+    const appId = rawAppId || DEFAULT_SURVEY_APP_ID;
+    const result = await fetchActiveSurveysFromPostHog(posthogEnv, appId);
+    res.json({
+      ok: true,
+      appId,
+      source: result.source,
+      surveys: result.surveys,
+    });
+  });
+
+  app.post('/api/analytics/surveys/responses', async (req, res) => {
+    const posthogEnv = getPostHogEnvFromProcess();
+    let authedEmail: string | undefined;
+    const authRes = await resolveAuthenticatedMember(req);
+    if (authRes.ok) authedEmail = authRes.member.email;
+    const submission = normalizeSurveySubmission(req.body, {
+      authenticatedEmail: authedEmail,
+      serviceEnv: posthogEnv.serviceEnv,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    if (!submission) {
+      res.status(400).json({ ok: false, error: '请填写需求标题或具体建议内容。' });
+      return;
+    }
+    const projectId =
+      typeof req.headers['x-project-id'] === 'string'
+        ? req.headers['x-project-id'].trim() || undefined
+        : undefined;
+    const forwarded = await submitSurveyResponseToPostHog(
+      submission,
+      posthogEnv,
+      undefined,
+      projectId,
+    );
+    res.status(forwarded.ok ? 200 : 502).json({
+      ok: forwarded.ok,
+      demand: forwarded.demand ?? null,
+      survey: forwarded.survey ?? null,
       posthogStatus: forwarded.status,
       ...(forwarded.error ? { error: forwarded.error } : {}),
     });
@@ -2261,6 +2318,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`FolioStream server running on http://0.0.0.0:${PORT}`);
+    syncSchedulerTimer();
   });
 }
 

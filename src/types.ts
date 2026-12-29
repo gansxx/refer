@@ -283,6 +283,7 @@ export interface RecommenderParams {
   mmrLambda: number;
   timeDecayRate: number;
   freshnessWeight?: number;           // Explicit recency weight (0.10 - 0.60, default 0.32)
+  readPenalty?: number;               // High penalty coefficient for already-read articles (0.00 - 0.95, default 0.75)
   explorationAlpha: number;
   topicBoosts: Record<string, number>;
 }
@@ -295,6 +296,7 @@ export interface RankedArticle {
     freshness: number;
     explorationBonus: number;
     qualityPrior: number;
+    readPenalty: number;
     mmrPenalty: number;
   };
   reason: string;

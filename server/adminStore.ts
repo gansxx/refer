@@ -31,10 +31,12 @@ import {
 } from '../src/data/seedData.ts';
 import {
   computeInterestProfile,
+  DEFAULT_READ_PENALTY,
   DEFAULT_RECOMMENDER_PARAMS,
   INTERACTION_WEIGHTS,
   rankArticles,
 } from '../src/lib/recommender.ts';
+import { computeNextRunAt } from './schedulerPolicy.ts';
 import {
   compressArticleBody,
   computeStorageCompressionStats,
@@ -109,6 +111,19 @@ function normalizeUserId(raw?: string): string {
 
 export interface ServerAdminStoreOptions {
   persistMembersPath?: string | null;
+  persistStatePath?: string | null;
+}
+
+interface PersistedSubscriptionMeta {
+  seenUrls?: string[];
+  lastFetchedAt?: string;
+  lastFetchStatus?: string;
+  scraperRecipe?: DynamicScraperRecipe;
+}
+
+interface PersistedSchedulerState {
+  schedulerConfig?: SchedulerConfig;
+  subscriptionMeta?: Record<string, PersistedSubscriptionMeta>;
 }
 
 export class ServerAdminStore {
@@ -120,6 +135,7 @@ export class ServerAdminStore {
   private userProfiles = new Map<string, UserProfileState>();
   private schedulerConfig: SchedulerConfig;
   private persistMembersPath: string | null;
+  private persistStatePath: string | null;
   private cloudPolicy: {
     defaultSummaryModel: GeminiSummaryModel;
     defaultChatModel: GeminiChatModel;
@@ -133,6 +149,12 @@ export class ServerAdminStore {
       options.persistMembersPath === undefined
         ? path.resolve(process.cwd(), 'server', 'data', 'members.json')
         : options.persistMembersPath;
+    this.persistStatePath =
+      options.persistStatePath !== undefined
+        ? options.persistStatePath
+        : options.persistMembersPath === null
+          ? null
+          : path.resolve(process.cwd(), 'server', 'data', 'scheduler-state.json');
     this.subscriptions = SEED_SUBSCRIPTIONS.map((s) => ({
       ...s,
       seenUrls: [],
@@ -161,13 +183,15 @@ export class ServerAdminStore {
     });
 
     this.schedulerConfig = {
-      enabled: false,
+      enabled: true,
       intervalMinutes: 60,
       fetchFullContent: true,
       autoSummarizeNew: false,
-      lastRunSummary: '尚未执行自动拉取（可开启定时调度或点击立即拉取）',
+      nextRunAt: computeNextRunAt(60),
+      lastRunSummary: '已启用持久化定时拉取，等待首个调度周期或点击立即拉取',
       logs: [],
     };
+    this.loadPersistedSchedulerState();
 
     this.cloudPolicy = {
       defaultSummaryModel: 'gemini-4-hydrogen',
@@ -226,6 +250,92 @@ export class ServerAdminStore {
     }
   }
 
+  private loadPersistedSchedulerState(): void {
+    if (!this.persistStatePath) return;
+    try {
+      if (!fs.existsSync(this.persistStatePath)) return;
+      const raw = fs.readFileSync(this.persistStatePath, 'utf8');
+      const parsed = JSON.parse(raw) as PersistedSchedulerState;
+      if (parsed.schedulerConfig && typeof parsed.schedulerConfig === 'object') {
+        const sc = parsed.schedulerConfig;
+        const intervalMinutes =
+          typeof sc.intervalMinutes === 'number' && !Number.isNaN(sc.intervalMinutes)
+            ? Math.max(5, Math.min(1440, Math.round(sc.intervalMinutes)))
+            : this.schedulerConfig.intervalMinutes;
+        const enabled =
+          typeof sc.enabled === 'boolean' ? sc.enabled : this.schedulerConfig.enabled;
+        this.schedulerConfig = {
+          enabled,
+          intervalMinutes,
+          fetchFullContent:
+            typeof sc.fetchFullContent === 'boolean'
+              ? sc.fetchFullContent
+              : this.schedulerConfig.fetchFullContent,
+          autoSummarizeNew:
+            typeof sc.autoSummarizeNew === 'boolean'
+              ? sc.autoSummarizeNew
+              : this.schedulerConfig.autoSummarizeNew,
+          lastRunAt: typeof sc.lastRunAt === 'string' ? sc.lastRunAt : undefined,
+          nextRunAt:
+            typeof sc.nextRunAt === 'string'
+              ? sc.nextRunAt
+              : enabled
+                ? computeNextRunAt(
+                    intervalMinutes,
+                    sc.lastRunAt && Number.isFinite(Date.parse(sc.lastRunAt))
+                      ? Date.parse(sc.lastRunAt)
+                      : Date.now(),
+                  )
+                : undefined,
+          lastRunSummary:
+            typeof sc.lastRunSummary === 'string'
+              ? sc.lastRunSummary
+              : this.schedulerConfig.lastRunSummary,
+          logs: Array.isArray(sc.logs) ? sc.logs.slice(0, 20) : [],
+        };
+      }
+      if (parsed.subscriptionMeta && typeof parsed.subscriptionMeta === 'object') {
+        for (const sub of this.subscriptions) {
+          const meta = parsed.subscriptionMeta[sub.id];
+          if (!meta || typeof meta !== 'object') continue;
+          if (Array.isArray(meta.seenUrls)) {
+            sub.seenUrls = meta.seenUrls.filter((u): u is string => typeof u === 'string').slice(0, 200);
+          }
+          if (typeof meta.lastFetchedAt === 'string') sub.lastFetchedAt = meta.lastFetchedAt;
+          if (typeof meta.lastFetchStatus === 'string') sub.lastFetchStatus = meta.lastFetchStatus;
+          if (meta.scraperRecipe && typeof meta.scraperRecipe === 'object') {
+            sub.scraperRecipe = meta.scraperRecipe;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal in read-only or corrupted state environments
+    }
+  }
+
+  private persistSchedulerState(): void {
+    if (!this.persistStatePath) return;
+    try {
+      const subscriptionMeta: Record<string, PersistedSubscriptionMeta> = {};
+      for (const sub of this.subscriptions) {
+        subscriptionMeta[sub.id] = {
+          seenUrls: sub.seenUrls ? sub.seenUrls.slice(0, 200) : [],
+          lastFetchedAt: sub.lastFetchedAt,
+          lastFetchStatus: sub.lastFetchStatus,
+          scraperRecipe: sub.scraperRecipe,
+        };
+      }
+      const payload: PersistedSchedulerState = {
+        schedulerConfig: this.schedulerConfig,
+        subscriptionMeta,
+      };
+      fs.mkdirSync(path.dirname(this.persistStatePath), { recursive: true });
+      fs.writeFileSync(this.persistStatePath, JSON.stringify(payload, null, 2), 'utf8');
+    } catch {
+      // Non-fatal in read-only environments
+    }
+  }
+
   private ensureUserProfile(rawUserId?: string): { userId: string; profile: UserProfileState } {
     const userId = normalizeUserId(rawUserId);
     let profile = this.userProfiles.get(userId);
@@ -236,6 +346,7 @@ export class ServerAdminStore {
           mmrLambda: DEFAULT_RECOMMENDER_PARAMS.mmrLambda,
           timeDecayRate: DEFAULT_RECOMMENDER_PARAMS.timeDecayRate,
           freshnessWeight: DEFAULT_RECOMMENDER_PARAMS.freshnessWeight ?? 0.32,
+          readPenalty: DEFAULT_RECOMMENDER_PARAMS.readPenalty ?? DEFAULT_READ_PENALTY,
           explorationAlpha: DEFAULT_RECOMMENDER_PARAMS.explorationAlpha,
           topicBoosts: {
             'AI 前沿': 0,
@@ -304,6 +415,9 @@ export class ServerAdminStore {
         0.1,
         Math.min(0.6, next.freshnessWeight),
       );
+    }
+    if (typeof next.readPenalty === 'number' && !Number.isNaN(next.readPenalty)) {
+      profile.recommenderParams.readPenalty = Math.max(0, Math.min(0.95, next.readPenalty));
     }
     if (typeof next.explorationAlpha === 'number' && !Number.isNaN(next.explorationAlpha)) {
       profile.recommenderParams.explorationAlpha = Math.max(
@@ -518,18 +632,20 @@ export class ServerAdminStore {
       this.schedulerConfig.autoSummarizeNew = patch.autoSummarizeNew;
     }
     this.schedulerConfig.nextRunAt = this.schedulerConfig.enabled
-      ? new Date(Date.now() + this.schedulerConfig.intervalMinutes * 60_000).toISOString()
+      ? computeNextRunAt(this.schedulerConfig.intervalMinutes)
       : undefined;
+    this.persistSchedulerState();
     return this.getSchedulerConfig();
   }
 
   recordFetchRunLog(log: FetchRunLog): SchedulerConfig {
     this.schedulerConfig.lastRunAt = log.timestamp;
     this.schedulerConfig.nextRunAt = this.schedulerConfig.enabled
-      ? new Date(Date.now() + this.schedulerConfig.intervalMinutes * 60_000).toISOString()
+      ? computeNextRunAt(this.schedulerConfig.intervalMinutes)
       : undefined;
     this.schedulerConfig.lastRunSummary = `检查 ${log.sourcesChecked} 源 · 新增 ${log.newArticlesAdded} 篇 · 跳过重复 ${log.skippedDuplicates} 篇 · 全文补全 ${log.fullTextFetched} 篇`;
     this.schedulerConfig.logs = [log, ...this.schedulerConfig.logs].slice(0, 20);
+    this.persistSchedulerState();
     return this.getSchedulerConfig();
   }
 
@@ -555,6 +671,7 @@ export class ServerAdminStore {
     ).slice(0, 200);
     this.subscriptions = [{ ...sub, seenUrls: seen }, ...this.subscriptions];
     this.articles = [...uniqueNew, ...this.articles];
+    this.persistSchedulerState();
     return uniqueNew.length;
   }
 
@@ -590,6 +707,7 @@ export class ServerAdminStore {
       ).slice(0, 200);
       if (recipe) sub.scraperRecipe = recipe;
     }
+    this.persistSchedulerState();
     return { addedCount: uniqueNew.length, skippedCount };
   }
 
@@ -631,6 +749,7 @@ export class ServerAdminStore {
     if (patch.scraperRecipe) {
       sub.scraperRecipe = patch.scraperRecipe;
     }
+    this.persistSchedulerState();
     return { ...sub };
   }
 

@@ -14,10 +14,13 @@ export const INTERACTION_WEIGHTS: Record<InteractionType, number> = {
   dismiss: -2.5,
 };
 
+export const DEFAULT_READ_PENALTY = 0.75;
+
 export const DEFAULT_RECOMMENDER_PARAMS: RecommenderParams = {
   mmrLambda: 0.72,
   timeDecayRate: 0.08,
   freshnessWeight: 0.32,
+  readPenalty: DEFAULT_READ_PENALTY,
   explorationAlpha: 0.18,
   topicBoosts: {
     'AI 前沿': 0.8,
@@ -284,7 +287,11 @@ function buildRecommendationReason(
   freshness: number,
   explorationBonus: number,
   mmrPenalty: number,
+  readPenalty: number,
 ): string {
+  if (article.read && readPenalty > 0) {
+    return '已读高权重降权 · 优先为你呈现未读新内容';
+  }
   if (contentRelevance >= 0.72) {
     return `深度契合你在「${article.category}」的近期研读偏好`;
   }
@@ -351,6 +358,15 @@ export function rankArticles(
   const wRelevance = remainingWeight * 0.58;
   const wQuality = remainingWeight * 0.24;
   const wExplore = remainingWeight * 0.18;
+  const readPenaltyCoeff = Math.max(
+    0,
+    Math.min(
+      0.95,
+      typeof params.readPenalty === 'number' && !Number.isNaN(params.readPenalty)
+        ? params.readPenalty
+        : DEFAULT_READ_PENALTY,
+    ),
+  );
   const refreshSeed = options?.refreshSeed && options.refreshSeed > 0 ? options.refreshSeed : 0;
 
   // Stage 1-2: Base utility score per candidate
@@ -399,21 +415,29 @@ export function rankArticles(
         params.explorationAlpha,
       );
       const qualityPrior = computeQualityPrior(article);
-      const readPenalty = article.read ? 0.06 : 0;
 
-      // Per-refresh recommendation reset jitter (rotates comparable items cleanly while honoring recency)
+      // Per-refresh recommendation reset jitter (scaled down for read items so they cannot overtake unread items)
+      const jitterScale = article.read ? 1 - readPenaltyCoeff : 1;
       const refreshDelta =
-        refreshSeed > 0 ? deterministicRefreshJitter(article.id, refreshSeed) * 0.065 : 0;
+        refreshSeed > 0
+          ? deterministicRefreshJitter(article.id, refreshSeed) * 0.065 * jitterScale
+          : 0;
 
-      const baseUtility = Math.max(
+      const rawUtility = Math.max(
         0.05,
         wRelevance * contentRelevance +
           wFreshness * freshness +
           wQuality * qualityPrior +
-          wExplore * Math.min(1, explorationBonus * 2.2) -
-          readPenalty +
+          wExplore * Math.min(1, explorationBonus * 2.2) +
           refreshDelta,
       );
+
+      let baseUtility = rawUtility;
+      let appliedReadPenalty = 0;
+      if (article.read && readPenaltyCoeff > 0) {
+        baseUtility = Math.max(0.01, rawUtility * (1 - readPenaltyCoeff));
+        appliedReadPenalty = Math.max(0, rawUtility - baseUtility);
+      }
 
       return {
         article,
@@ -423,6 +447,7 @@ export function rankArticles(
         freshness,
         explorationBonus,
         qualityPrior,
+        readPenalty: appliedReadPenalty,
       };
     });
 
@@ -448,7 +473,8 @@ export function rankArticles(
         if (pairSim > maxSim) maxSim = pairSim;
       }
 
-      const mmrScore = lambda * cand.baseUtility - (1 - lambda) * maxSim;
+      const readMmrDemotion = cand.article.read ? readPenaltyCoeff * 0.45 : 0;
+      const mmrScore = lambda * cand.baseUtility - (1 - lambda) * maxSim - readMmrDemotion;
       if (mmrScore > bestMmrScore) {
         bestMmrScore = mmrScore;
         bestIndex = i;
@@ -458,7 +484,7 @@ export function rankArticles(
 
     const [chosen] = remaining.splice(bestIndex, 1);
     const normalizedDisplayScore = Math.max(
-      0.1,
+      0.05,
       Math.min(0.99, chosen.baseUtility - bestPenalty * 0.35),
     );
 
@@ -470,6 +496,7 @@ export function rankArticles(
         freshness: Number(chosen.freshness.toFixed(3)),
         explorationBonus: Number(chosen.explorationBonus.toFixed(3)),
         qualityPrior: Number(chosen.qualityPrior.toFixed(3)),
+        readPenalty: Number(chosen.readPenalty.toFixed(3)),
         mmrPenalty: Number(bestPenalty.toFixed(3)),
       },
       reason: buildRecommendationReason(
@@ -478,6 +505,7 @@ export function rankArticles(
         chosen.freshness,
         chosen.explorationBonus,
         bestPenalty,
+        chosen.readPenalty,
       ),
     });
   }

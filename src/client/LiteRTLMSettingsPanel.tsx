@@ -20,6 +20,7 @@ import {
   ExternalLink,
   LogIn,
   LogOut,
+  MessageSquarePlus,
   Moon,
   RefreshCw,
   Server,
@@ -64,6 +65,7 @@ interface Props {
   onSignIn: () => void;
   onSignOut: () => void;
   onOpenAdminConsole: () => void;
+  onOpenSurvey?: () => void;
   cloudApiConfigured: boolean;
 }
 
@@ -80,6 +82,7 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
   onSignIn,
   onSignOut,
   onOpenAdminConsole,
+  onOpenSurvey,
   cloudApiConfigured,
 }) => {
   const isDark = theme === 'dark';
@@ -855,6 +858,30 @@ export const LiteRTLMSettingsPanel: React.FC<Props> = ({
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* PostHog Survey Feedback & Feature Demand Entry */}
+          {onOpenSurvey && (
+            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <MessageSquarePlus className="w-4 h-4 text-[#FF5C00] shrink-0" />
+                  <h4 className={`text-sm font-semibold ${primaryText}`}>需求建议与反馈（PostHog Survey）</h4>
+                </div>
+                <p className={`text-xs leading-relaxed ${mutedText}`}>
+                  使用过程中随时提交新功能需求或问题反馈，自动入库关联至 <span className="font-mono">{githubRepo}</span>。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="settings-open-survey-btn"
+                onClick={onOpenSurvey}
+                className="inline-flex items-center justify-center gap-1.5 px-4 h-10 rounded-xl bg-[#FF5C00] hover:bg-[#E05100] text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5" />
+                <span>提出新需求</span>
+              </button>
+            </div>
+          )}
 
           {/* App Version & GitHub Releases In-App Self-Updater */}
           <div className="p-4 sm:p-5 space-y-3">

@@ -14,8 +14,12 @@ import {
 } from '../../server/cfAuth.ts';
 import {
   captureBackendEvent,
+  DEFAULT_SURVEY_APP_ID,
+  fetchActiveSurveysFromPostHog,
   forwardEventsToPostHog,
   normalizeAnalyticsBatch,
+  normalizeSurveySubmission,
+  submitSurveyResponseToPostHog,
   type PostHogEnv,
 } from '../../server/posthogClient.ts';
 import {
@@ -39,6 +43,10 @@ import type {
   TrafficCategory,
   TranslationTargetLang,
 } from '../../src/types.ts';
+import {
+  isScheduledRunDue,
+  selectDueSubscriptionsBatch,
+} from '../../server/schedulerPolicy.ts';
 import { D1FolioStore, DEFAULT_ADMIN_USER_ID, paginateList } from './store.ts';
 import {
   analyzeImageWithGeminiRest,
@@ -115,7 +123,7 @@ function getCorsHeaders(request: Request, env: WorkerEnv): Record<string, string
     headers['Access-Control-Allow-Credentials'] = 'true';
     headers['Access-Control-Allow-Methods'] = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
     headers['Access-Control-Allow-Headers'] =
-      'Content-Type,Authorization,X-User-Id,X-Local-Test-Key';
+      'Content-Type,Authorization,X-User-Id,X-Local-Test-Key,X-Project-Id';
   }
   return headers;
 }
@@ -183,6 +191,7 @@ async function ingestSource(params: {
   url: string;
   fetchMode: FetchMode;
   fetchFullContent: boolean;
+  maxFullTextPerSource?: number;
   existingSeenUrls: string[];
   existingRecipe?: DynamicScraperRecipe;
   sourceId: string;
@@ -261,7 +270,12 @@ async function ingestSource(params: {
       if (isVideoItem) {
         content = content.slice(0, 600);
         fullTextFetched = false;
-      } else if (params.fetchFullContent && content.length < 600 && i < 6 && item.url !== doc.finalUrl) {
+      } else if (
+        params.fetchFullContent &&
+        content.length < 600 &&
+        fullTextFetchedCount < (params.maxFullTextPerSource ?? 6) &&
+        item.url !== doc.finalUrl
+      ) {
         try {
           const page = await fetchSafeExternal(item.url, 'text/html,*/*;q=0.8');
           const extracted = extractReadableArticleContent(page.text, page.finalUrl);
@@ -439,7 +453,126 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   }
 }
 
+async function runScheduledFetchCycle(
+  env: WorkerEnv,
+  store: D1FolioStore,
+  trigger: 'scheduled' | 'manual',
+  nowMs: number = Date.now(),
+): Promise<{
+  skipped: boolean;
+  schedulerConfig: Awaited<ReturnType<D1FolioStore['getSchedulerConfig']>>;
+}> {
+  await store.ensureSeeded();
+  const cfg = await store.getSchedulerConfig();
+  if (trigger === 'scheduled' && !isScheduledRunDue(cfg, nowMs)) {
+    return { skipped: true, schedulerConfig: cfg };
+  }
+
+  const lockOwner = `${trigger}-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+  const locked = await store.acquireSchedulerLock(lockOwner);
+  if (!locked) {
+    return { skipped: true, schedulerConfig: cfg };
+  }
+
+  try {
+    const dueSubs = selectDueSubscriptionsBatch(await store.getSubscriptions(), 8);
+    let newArticlesAdded = 0;
+    let skippedDuplicates = 0;
+    let fullTextFetched = 0;
+    let autoSummarizedCount = 0;
+    const errors: string[] = [];
+
+    for (const sub of dueSubs) {
+      try {
+        const shouldFetchFull =
+          sub.sourceType === 'video' ? false : (sub.fetchFullContent ?? cfg.fetchFullContent);
+        const res = await ingestSource({
+          url: sub.url,
+          fetchMode: sub.fetchMode ?? 'rss',
+          fetchFullContent: shouldFetchFull,
+          maxFullTextPerSource: 2,
+          existingSeenUrls: sub.seenUrls ?? [],
+          existingRecipe: sub.scraperRecipe,
+          sourceId: sub.id,
+          sourceName: sub.name,
+          category: sub.category,
+        });
+        const appended = await store.appendArticlesToSubscription(
+          sub.id,
+          res.newArticles,
+          res.statusMessage,
+          res.recipe,
+        );
+        newArticlesAdded += appended.addedCount;
+        skippedDuplicates += res.skippedDuplicates + appended.skippedCount;
+        fullTextFetched += res.fullTextFetchedCount;
+
+        if (cfg.autoSummarizeNew && env.GEMINI_API_KEY && autoSummarizedCount < 2) {
+          for (const art of res.newArticles) {
+            if (autoSummarizedCount >= 2) break;
+            try {
+              const cloudCfg = await store.getCloudAIConfig(env.GEMINI_API_KEY);
+              const summary = await summarizeWithGeminiRest(env.GEMINI_API_KEY, {
+                title: art.title,
+                content: art.content,
+                sourceName: art.sourceName,
+                model: cloudCfg.defaultSummaryModel,
+              });
+              await store.updateArticle(art.id, {
+                aiSummary: summary,
+                category: summary.category,
+                tags: summary.tags,
+              });
+              autoSummarizedCount += 1;
+            } catch {
+              // Non-fatal auto-summarize failure
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '抓取失败';
+        errors.push(`${sub.name}: ${msg}`);
+        await store.updateSubscription(sub.id, {
+          lastFetchedAt: new Date(nowMs).toISOString(),
+          lastFetchStatus: `上次抓取失败：${msg.slice(0, 80)}`,
+        });
+      }
+    }
+
+    if ((await store.getLifecycleConfig()).autoCleanupEnabled) {
+      await store.runLifecycleAndCompression();
+    }
+
+    const schedulerConfig = await store.recordFetchRunLog({
+      id: `run-${Date.now()}`,
+      timestamp: new Date(nowMs).toISOString(),
+      trigger,
+      sourcesChecked: dueSubs.length,
+      newArticlesAdded,
+      skippedDuplicates,
+      fullTextFetched,
+      errors: errors.slice(0, 8),
+    });
+    return { skipped: false, schedulerConfig };
+  } finally {
+    await store.releaseSchedulerLock(lockOwner);
+  }
+}
+
 export default {
+  async scheduled(
+    controller: ScheduledController,
+    env: WorkerEnv,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    const store = new D1FolioStore(env.DB, env.ADMIN_OWNER_EMAIL || 'gansxxzhgo@gmail.com');
+    ctx.waitUntil(
+      runScheduledFetchCycle(env, store, 'scheduled', controller.scheduledTime).then(
+        () => undefined,
+      ),
+    );
+  },
+
   async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const cors = getCorsHeaders(request, env);
     if (request.method === 'OPTIONS') {
@@ -496,6 +629,56 @@ export default {
             ok: forwarded.ok,
             received: events.length,
             forwarded: forwarded.forwarded,
+            posthogStatus: forwarded.status,
+            ...(forwarded.error ? { error: forwarded.error } : {}),
+          },
+          forwarded.ok ? 200 : 502,
+          cors,
+        );
+      }
+
+      if (pathname === '/api/analytics/surveys/active' && method === 'GET') {
+        const appId = (url.searchParams.get('app_id') || DEFAULT_SURVEY_APP_ID).trim();
+        const result = await fetchActiveSurveysFromPostHog(posthogEnv, appId);
+        return jsonResponse(
+          {
+            ok: true,
+            appId: appId || DEFAULT_SURVEY_APP_ID,
+            source: result.source,
+            surveys: result.surveys,
+          },
+          200,
+          cors,
+        );
+      }
+
+      if (pathname === '/api/analytics/surveys/responses' && method === 'POST') {
+        const body = await readJsonBody(request);
+        let authedEmail: string | undefined;
+        const authRes = await resolveAuth(request, env, store);
+        if (authRes.ok) {
+          authedEmail = authRes.member.email;
+        }
+        const submission = normalizeSurveySubmission(body, {
+          authenticatedEmail: authedEmail,
+          serviceEnv: posthogEnv.serviceEnv,
+          origin: request.headers.get('Origin') || undefined,
+        });
+        if (!submission) {
+          return jsonResponse({ ok: false, error: '请填写需求标题或具体建议内容。' }, 400, cors);
+        }
+        const projectId = request.headers.get('X-Project-Id')?.trim() || undefined;
+        const forwarded = await submitSurveyResponseToPostHog(
+          submission,
+          posthogEnv,
+          undefined,
+          projectId,
+        );
+        return jsonResponse(
+          {
+            ok: forwarded.ok,
+            demand: forwarded.demand ?? null,
+            survey: forwarded.survey ?? null,
             posthogStatus: forwarded.status,
             ...(forwarded.error ? { error: forwarded.error } : {}),
           },
@@ -1280,46 +1463,7 @@ export default {
       }
 
       if (pathname === '/api/admin/scheduler/run-now' && method === 'POST') {
-        const enabledSubs = (await store.getSubscriptions()).filter((s) => s.enabled);
-        let newArticlesAdded = 0;
-        let skippedDuplicates = 0;
-        let fullTextFetched = 0;
-        const errors: string[] = [];
-        for (const sub of enabledSubs.slice(0, 6)) {
-          try {
-            const res = await ingestSource({
-              url: sub.url,
-              fetchMode: sub.fetchMode ?? 'rss',
-              fetchFullContent: false,
-              existingSeenUrls: sub.seenUrls ?? [],
-              existingRecipe: sub.scraperRecipe,
-              sourceId: sub.id,
-              sourceName: sub.name,
-              category: sub.category,
-            });
-            const appended = await store.appendArticlesToSubscription(
-              sub.id,
-              res.newArticles,
-              res.statusMessage,
-              res.recipe,
-            );
-            newArticlesAdded += appended.addedCount;
-            skippedDuplicates += res.skippedDuplicates + appended.skippedCount;
-            fullTextFetched += res.fullTextFetchedCount;
-          } catch (err) {
-            errors.push(`${sub.name}: ${err instanceof Error ? err.message : '抓取失败'}`);
-          }
-        }
-        const schedulerConfig = await store.recordFetchRunLog({
-          id: `run-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          trigger: 'manual',
-          sourcesChecked: Math.min(6, enabledSubs.length),
-          newArticlesAdded,
-          skippedDuplicates,
-          fullTextFetched,
-          errors: errors.slice(0, 8),
-        });
+        const { schedulerConfig } = await runScheduledFetchCycle(env, store, 'manual');
         return respondAndTrack({
           schedulerConfig,
           articles: await store.getAllArticles(true),

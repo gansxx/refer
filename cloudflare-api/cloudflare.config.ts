@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from 'cf/config';
+import { bindings, defineConfig, triggers } from 'cf/config';
 import * as entrypoint from './src/index.ts' with { type: 'cf-worker' };
 
 export default defineConfig({
@@ -6,6 +6,8 @@ export default defineConfig({
     name: 'foliostream-api',
     entrypoint,
     compatibilityDate: '2026-12-01',
+    workersDev: true,
+    triggers: [triggers.scheduled({ schedule: '*/15 * * * *' })],
     env: {
       DB: bindings.d1({
         id: '3954f03d-f5de-407c-91ec-5283c027f85e',

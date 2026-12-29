@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ServerAdminStore } from './adminStore';
 import { isLocalTestKeyEnabled, verifyCfAuthJwtLocal, verifyLocalTestKey } from './cfAuth';
 import { normalizeAnalyticsBatch } from './posthogClient';
@@ -171,6 +174,12 @@ test('per-user recommendation engine strictly isolates user profiles, events, an
     userA,
   );
 
+  // Before marking read, User A's Energy Science score rises relative to User B
+  const feedABoosted = store.getRankedFeed(false, userA);
+  const energyABoosted = feedABoosted.find((r) => r.article.category === '能源科学');
+  assert.ok(energyABoosted);
+  assert.ok(energyABoosted.finalScore > energyBeforeB.finalScore);
+
   // Mark all read ONLY for User A
   const markedA = store.markAllRead(undefined, userA);
   assert.ok(markedA > 0);
@@ -182,8 +191,10 @@ test('per-user recommendation engine strictly isolates user profiles, events, an
   const energyAfterB = feedB.find((r) => r.article.category === '能源科学');
   assert.ok(energyA && energyAfterB);
 
-  // User A's Energy Science score rose & all articles are read
-  assert.ok(energyA.finalScore > energyAfterB.finalScore);
+  // User A's boosted topic still has higher contentRelevance, all articles are read, and high readPenalty applies
+  assert.ok(energyA.breakdown.contentRelevance > energyAfterB.breakdown.contentRelevance);
+  assert.ok(energyA.breakdown.readPenalty > 0);
+  assert.equal(energyAfterB.breakdown.readPenalty, 0);
   assert.equal(feedA.every((r) => r.article.read === true), true);
 
   // User B's Energy Science score & read states remain completely untouched
@@ -226,17 +237,24 @@ test('personalized recommended subscription sources adapt to user reading histor
 test('scheduler config updates and run log recording work properly', () => {
   const store = new ServerAdminStore({ persistMembersPath: null });
   const initial = store.getSchedulerConfig();
-  assert.equal(initial.enabled, false);
+  assert.equal(initial.enabled, true);
+  assert.ok(initial.nextRunAt);
 
   const updated = store.updateSchedulerConfig({
+    enabled: false,
+  });
+  assert.equal(updated.enabled, false);
+  assert.equal(updated.nextRunAt, undefined);
+
+  const reEnabled = store.updateSchedulerConfig({
     enabled: true,
     intervalMinutes: 30,
     fetchFullContent: true,
     autoSummarizeNew: true,
   });
-  assert.equal(updated.enabled, true);
-  assert.equal(updated.intervalMinutes, 30);
-  assert.ok(updated.nextRunAt);
+  assert.equal(reEnabled.enabled, true);
+  assert.equal(reEnabled.intervalMinutes, 30);
+  assert.ok(reEnabled.nextRunAt);
 
   store.recordFetchRunLog({
     id: 'run-1',
@@ -252,6 +270,50 @@ test('scheduler config updates and run log recording work properly', () => {
   const afterLog = store.getSchedulerConfig();
   assert.equal(afterLog.logs.length, 1);
   assert.equal(afterLog.logs[0].newArticlesAdded, 2);
+});
+
+test('scheduler state and subscription cursors persist across ServerAdminStore restarts', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'foliostream-sched-'));
+  const statePath = path.join(tmpDir, 'scheduler-state.json');
+  try {
+    const store1 = new ServerAdminStore({
+      persistMembersPath: null,
+      persistStatePath: statePath,
+    });
+    const runAt = '2026-12-29T03:00:00.000Z';
+    store1.updateSchedulerConfig({ enabled: true, intervalMinutes: 45, autoSummarizeNew: true });
+    store1.recordFetchRunLog({
+      id: 'run-persist-1',
+      timestamp: runAt,
+      trigger: 'scheduled',
+      sourcesChecked: 3,
+      newArticlesAdded: 5,
+      skippedDuplicates: 7,
+      fullTextFetched: 2,
+      errors: [],
+    });
+    const firstSub = store1.getSubscriptions()[0];
+    store1.appendArticlesToSubscription(firstSub.id, [], '测试游标持久化');
+    const savedNextRun = store1.getSchedulerConfig().nextRunAt;
+
+    const store2 = new ServerAdminStore({
+      persistMembersPath: null,
+      persistStatePath: statePath,
+    });
+    const restoredCfg = store2.getSchedulerConfig();
+    assert.equal(restoredCfg.enabled, true);
+    assert.equal(restoredCfg.intervalMinutes, 45);
+    assert.equal(restoredCfg.autoSummarizeNew, true);
+    assert.equal(restoredCfg.lastRunAt, runAt);
+    assert.equal(restoredCfg.nextRunAt, savedNextRun);
+    assert.equal(restoredCfg.logs.length, 1);
+    assert.equal(restoredCfg.logs[0].id, 'run-persist-1');
+    const restoredSub = store2.getSubscriptionById(firstSub.id);
+    assert.equal(restoredSub?.lastFetchStatus, '测试游标持久化');
+    assert.ok(restoredSub?.lastFetchedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('getCloudAIConfig never exposes raw GEMINI_API_KEY', () => {

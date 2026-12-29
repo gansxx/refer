@@ -3,8 +3,64 @@
  * Batches events and posts to backend proxy `/api/analytics/capture`, which forwards
  * securely to the deployed `analyze_posthog` Cloud Run service using its server-side INGEST_API_KEY.
  */
-import { buildApiUrl } from './apiConfig';
+import { buildApiUrl, getLocalTestKey } from './apiConfig';
 import { getFreshCfAccessToken } from './cfAuthClient';
+
+export const DEFAULT_SURVEY_APP_ID = 'foliostream';
+
+export type SurveyPriority = 'low' | 'medium' | 'high' | 'critical';
+
+export interface SurveyQuestion {
+  id: string;
+  type: 'open' | 'rating' | 'single_choice' | 'multiple_choice' | 'link';
+  question: string;
+  description?: string;
+  required?: boolean;
+  choices?: string[];
+  scale?: number;
+}
+
+export interface ActiveSurvey {
+  id: string;
+  app_id: string;
+  github_repo: string;
+  default_branch?: string;
+  name: string;
+  description?: string;
+  type?: 'popover' | 'widget' | 'api';
+  status?: 'active' | 'draft' | 'archived';
+  questions: SurveyQuestion[];
+}
+
+export interface SurveyResponseAnswer {
+  question_id: string;
+  question?: string;
+  answer: string | string[] | number;
+}
+
+export interface SurveySubmissionInput {
+  app_id?: string;
+  survey_id?: string;
+  title?: string;
+  summary?: string;
+  priority?: SurveyPriority;
+  tags?: string[];
+  responses: SurveyResponseAnswer[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface SurveySubmissionResult {
+  ok: boolean;
+  demand?: {
+    id?: string;
+    github_repo?: string;
+    status?: string;
+    title?: string;
+    priority?: string;
+  } | null;
+  survey?: ActiveSurvey | null;
+  error?: string;
+}
 
 const DISTINCT_ID_KEY = 'foliostream_analytics_distinct_id_v1';
 const SESSION_KEY = 'foliostream_analytics_session_v1';
@@ -180,6 +236,66 @@ export function identifyUser(distinctId: string, userProps: Record<string, unkno
 
 export function resetAnalyticsIdentity(): void {
   identifiedId = null;
+}
+
+export function getAnalyticsDistinctId(): string {
+  return identifiedId || getAnonymousDistinctId();
+}
+
+export async function fetchActiveSurveys(
+  appId: string = DEFAULT_SURVEY_APP_ID,
+): Promise<{ surveys: ActiveSurvey[]; source: string }> {
+  const res = await fetch(
+    buildApiUrl(`/api/analytics/surveys/active?app_id=${encodeURIComponent(appId)}`),
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`加载反馈问卷失败 (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as { surveys?: ActiveSurvey[]; source?: string };
+  return {
+    surveys: Array.isArray(data.surveys) ? data.surveys : [],
+    source: data.source || 'remote',
+  };
+}
+
+export async function submitSurveyFeedback(
+  input: SurveySubmissionInput,
+): Promise<SurveySubmissionResult> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const token = await getFreshCfAccessToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const localKey = getLocalTestKey();
+  if (localKey) headers['X-Local-Test-Key'] = localKey;
+
+  const res = await fetch(buildApiUrl('/api/analytics/surveys/responses'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      app_id: input.app_id || DEFAULT_SURVEY_APP_ID,
+      survey_id: input.survey_id,
+      title: input.title,
+      summary: input.summary,
+      priority: input.priority,
+      tags: input.tags,
+      responses: input.responses,
+      distinct_id: getAnalyticsDistinctId(),
+      current_url: typeof window !== 'undefined' ? window.location.href : undefined,
+      metadata: {
+        ...detectEnvironmentProps(),
+        $session_id: getActiveSessionId(),
+        ...input.metadata,
+      },
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as SurveySubmissionResult;
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || `提交需求反馈失败 (HTTP ${res.status})`);
+  }
+  return data;
 }
 
 export function initAnalytics(surface: 'client-web' | 'client-android' | 'admin-panel'): void {

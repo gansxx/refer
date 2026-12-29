@@ -205,3 +205,96 @@ test('refreshSeed resets recommendation scores across client refreshes determini
   assert.notEqual(scores1, scores2);
 });
 
+test('default high readPenalty strictly demotes already-read articles below unread articles', () => {
+  const readFav = makeArticle({
+    id: 'read-fav',
+    sourceId: 'src-fav',
+    title: 'Deep Silicon Photonic Interconnect Architecture',
+    category: '芯片硬件',
+    tags: ['硅光子', '芯片'],
+    publishedAt: '2026-12-12T07:55:00Z',
+    read: true,
+  });
+  const readSecond = makeArticle({
+    id: 'read-second',
+    sourceId: 'src-old',
+    title: 'Legacy Hardware Notes',
+    category: '行业观察',
+    tags: ['观察'],
+    publishedAt: '2026-11-25T07:00:00Z',
+    read: true,
+  });
+  const unreadOther = makeArticle({
+    id: 'unread-other',
+    sourceId: 'src-other',
+    title: 'Editorial Typography Guide',
+    category: '产品设计',
+    tags: ['排版'],
+    publishedAt: '2026-12-10T07:00:00Z',
+    read: false,
+  });
+
+  const events: ReadingEvent[] = [
+    {
+      id: 'ev-r1',
+      articleId: 'read-fav',
+      articleTitle: readFav.title,
+      category: '芯片硬件',
+      tags: ['硅光子', '芯片'],
+      eventType: 'bookmark',
+      weight: 3.0,
+      timestamp: '2026-12-12T07:56:00Z',
+    },
+    {
+      id: 'ev-r2',
+      articleId: 'read-fav',
+      articleTitle: readFav.title,
+      category: '芯片硬件',
+      tags: ['硅光子', '芯片'],
+      eventType: 'view',
+      weight: 1.0,
+      timestamp: '2026-12-12T07:57:00Z',
+    },
+  ];
+
+  const ranked = rankArticles(
+    [readFav, readSecond, unreadOther],
+    events,
+    DEFAULT_RECOMMENDER_PARAMS,
+    NOW,
+    { refreshSeed: 42 },
+  );
+
+  // Unread article must strictly outrank both already-read articles
+  assert.equal(ranked[0].article.id, 'unread-other');
+  assert.equal(ranked[0].breakdown.readPenalty, 0);
+
+  // Relative order among read articles preserved
+  assert.equal(ranked[1].article.id, 'read-fav');
+  assert.equal(ranked[2].article.id, 'read-second');
+  assert.ok(ranked[1].breakdown.readPenalty > 0.25);
+  assert.ok(ranked[0].finalScore > ranked[1].finalScore);
+  assert.ok(ranked[1].reason.includes('已读'));
+
+  // Disabling readPenalty restores read high-relevance article to top
+  const noPenalty = rankArticles(
+    [readFav, readSecond, unreadOther],
+    events,
+    { ...DEFAULT_RECOMMENDER_PARAMS, readPenalty: 0 },
+    NOW,
+  );
+  assert.equal(noPenalty[0].article.id, 'read-fav');
+  assert.equal(noPenalty[0].breakdown.readPenalty, 0);
+
+  // Marking unread removes the penalty immediately
+  const unreadFav = { ...readFav, read: false };
+  const restored = rankArticles(
+    [unreadFav, readSecond, unreadOther],
+    events,
+    DEFAULT_RECOMMENDER_PARAMS,
+    NOW,
+  );
+  assert.equal(restored[0].article.id, 'read-fav');
+  assert.equal(restored[0].breakdown.readPenalty, 0);
+});
+

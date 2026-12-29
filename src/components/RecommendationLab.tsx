@@ -11,6 +11,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import type { Article, RankedArticle, ReadingEvent, RecommenderParams } from '../types';
 import {
   computeInterestProfile,
+  DEFAULT_READ_PENALTY,
   DEFAULT_RECOMMENDER_PARAMS,
 } from '../lib/recommender';
 import {
@@ -71,6 +72,10 @@ export const RecommendationLab: React.FC<Props> = ({
     typeof params.freshnessWeight === 'number'
       ? params.freshnessWeight
       : (DEFAULT_RECOMMENDER_PARAMS.freshnessWeight ?? 0.32);
+  const effectiveReadPenalty =
+    typeof params.readPenalty === 'number'
+      ? params.readPenalty
+      : (DEFAULT_RECOMMENDER_PARAMS.readPenalty ?? DEFAULT_READ_PENALTY);
   const totalRankedCount = rankedTotal ?? rankedArticles.length;
   const interestProfile = computeInterestProfile(events, params.topicBoosts);
   const topics = Object.keys(DEFAULT_RECOMMENDER_PARAMS.topicBoosts);
@@ -435,6 +440,35 @@ export const RecommendationLab: React.FC<Props> = ({
 
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
+                <label htmlFor="slider-read-penalty" className="font-medium text-slate-800">
+                  已读文章高惩罚系数 (p_read)
+                </label>
+                <span className="font-mono tabular-nums text-[#B91C1C] font-medium">
+                  {Math.round(effectiveReadPenalty * 100)}%
+                </span>
+              </div>
+              <input
+                id="slider-read-penalty"
+                data-testid="slider-read-penalty"
+                type="range"
+                min="0"
+                max="0.95"
+                step="0.05"
+                value={effectiveReadPenalty}
+                onChange={(e) =>
+                  onParamsChange({ ...params, readPenalty: Number(e.target.value) })
+                }
+                className="w-full accent-[#B91C1C]"
+              />
+              <div className="flex justify-between text-[11px] text-slate-500">
+                <span>0%（不降权已读）</span>
+                <span>75%（推荐默认，强沉底）</span>
+                <span>95%（极强沉底）</span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
                 <label htmlFor="slider-decay" className="font-medium text-slate-800">
                   指数时间衰减系数 (λ / 天)
                 </label>
@@ -620,6 +654,7 @@ export const RecommendationLab: React.FC<Props> = ({
                 <th className="py-3 px-4 text-right whitespace-nowrap">内容相关</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">时效新鲜</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">UCB 探索</th>
+                <th className="py-3 px-4 text-right whitespace-nowrap">已读惩罚</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">MMR 惩罚</th>
               </tr>
             </thead>
@@ -635,9 +670,14 @@ export const RecommendationLab: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() => onOpenArticle(item.article)}
-                        className="font-medium text-slate-900 hover:text-[#1D4ED8] text-left line-clamp-1"
+                        className="font-medium text-slate-900 hover:text-[#1D4ED8] text-left line-clamp-1 inline-flex items-center gap-1.5"
                       >
-                        {item.article.title}
+                        <span className="truncate">{item.article.title}</span>
+                        {item.article.read && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-medium shrink-0">
+                            已读
+                          </span>
+                        )}
                       </button>
                       <p className="text-[11px] text-slate-500 mt-0.5">
                         {item.article.category} · {item.article.sourceName} · {item.reason}
@@ -654,6 +694,11 @@ export const RecommendationLab: React.FC<Props> = ({
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-[#15803D]">
                       +{item.breakdown.explorationBonus.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#B91C1C]">
+                      {item.breakdown.readPenalty > 0
+                        ? `-${item.breakdown.readPenalty.toFixed(2)}`
+                        : '0.00'}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-amber-700">
                       -{item.breakdown.mmrPenalty.toFixed(2)}

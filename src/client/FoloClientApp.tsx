@@ -24,6 +24,7 @@ import {
   Home,
   Image as ImageIcon,
   Layers,
+  MessageSquarePlus,
   MessageSquareText,
   Moon,
   MoreHorizontal,
@@ -82,6 +83,7 @@ import {
   loadOfflineCache,
 } from './offlineCacheStore';
 import { FoloReaderSheet } from './FoloReaderSheet';
+import { SurveyFeedbackSheet } from './SurveyFeedbackSheet';
 import { LiteRTLMSettingsPanel } from './LiteRTLMSettingsPanel';
 import { TagCloudBar } from './TagCloudBar';
 import { matchesArticleTagFilter, type ActiveTagFilter } from './tagCloud';
@@ -92,9 +94,23 @@ import {
   mergeRankedArticlesSafely,
   patchArticleInRankedList,
 } from './articleStateMerge';
+import {
+  pushNavigationHistory,
+  resolveBackNavigation,
+  snapshotsEqual,
+  type BackBottomTab,
+  type BackContentFilterMode,
+  type NavigationSnapshot,
+} from './backNavigation';
 
-type BottomTab = 'home' | 'subscriptions' | 'discover' | 'settings';
-type ContentFilterMode = 'articles' | 'social' | 'video' | 'vision' | 'chat';
+type BottomTab = BackBottomTab;
+type ContentFilterMode = BackContentFilterMode;
+
+declare global {
+  interface Window {
+    __foliostreamHandleBack?: () => boolean;
+  }
+}
 
 const LITERT_STORAGE_KEY = 'foliostream_litert_config_v1';
 const THEME_STORAGE_KEY = 'foliostream_client_theme_v1';
@@ -227,8 +243,9 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [showCategoryMenu, setShowCategoryMenu] = useState(false);
 
-  // Floating row action popover ("标记为已读")
+  // Floating row action popover ("标记为已读") & PostHog Survey feedback sheet
   const [openPopoverArticleId, setOpenPopoverArticleId] = useState<string | null>(null);
+  const [surveyOpen, setSurveyOpen] = useState(false);
 
   // Selected article
   const [activeArticleId, setActiveArticleId] = useState<string | null>(null);
@@ -337,6 +354,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
               freshness: 0.8,
               explorationBonus: 0,
               qualityPrior: 0.85,
+              readPenalty: 0,
               mmrPenalty: 0,
             },
             reason: '来自设备本地离线缓存',
@@ -502,21 +520,112 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
     return Array.from(set);
   }, [rankedArticles]);
 
+  // Navigation history for Android right-swipe / system back gesture
+  const navHistoryRef = useRef<NavigationSnapshot[]>([]);
+  const navSnapshotRef = useRef<NavigationSnapshot>({
+    bottomTab: 'home',
+    contentMode: 'articles',
+    selectedSourceId: null,
+    selectedCategory: '全部',
+    activeTagFilter: null,
+    mobileReaderOpen: false,
+  });
+  const overlaysRef = useRef({ surveyOpen: false, popoverOpen: false, categoryMenuOpen: false });
+
+  useEffect(() => {
+    navSnapshotRef.current = {
+      bottomTab,
+      contentMode,
+      selectedSourceId,
+      selectedCategory,
+      activeTagFilter,
+      mobileReaderOpen,
+    };
+  }, [bottomTab, contentMode, selectedSourceId, selectedCategory, activeTagFilter, mobileReaderOpen]);
+
+  useEffect(() => {
+    overlaysRef.current = {
+      surveyOpen,
+      popoverOpen: openPopoverArticleId !== null,
+      categoryMenuOpen: showCategoryMenu,
+    };
+  }, [surveyOpen, openPopoverArticleId, showCategoryMenu]);
+
+  const applyNavigationSnapshot = useCallback((next: NavigationSnapshot) => {
+    setBottomTab(next.bottomTab);
+    setContentMode(next.contentMode);
+    setSelectedSourceId(next.selectedSourceId);
+    setSelectedCategory(next.selectedCategory);
+    setActiveTagFilter(next.activeTagFilter);
+    setMobileReaderOpen(next.mobileReaderOpen);
+  }, []);
+
+  const recordBeforeNavigate = useCallback(
+    (nextPartial: Partial<NavigationSnapshot>) => {
+      const current = navSnapshotRef.current;
+      const target: NavigationSnapshot = { ...current, ...nextPartial };
+      if (!snapshotsEqual(current, target)) {
+        navHistoryRef.current = pushNavigationHistory(navHistoryRef.current, current);
+      }
+    },
+    [],
+  );
+
+  const handleNavigateBack = useCallback((): boolean => {
+    const resolution = resolveBackNavigation(
+      navSnapshotRef.current,
+      overlaysRef.current,
+      navHistoryRef.current,
+    );
+    if (resolution.action === 'close-survey') {
+      setSurveyOpen(false);
+      return true;
+    }
+    if (resolution.action === 'close-popover') {
+      setOpenPopoverArticleId(null);
+      return true;
+    }
+    if (resolution.action === 'close-category-menu') {
+      setShowCategoryMenu(false);
+      return true;
+    }
+    if (resolution.action === 'restore-snapshot') {
+      navHistoryRef.current = resolution.nextHistory;
+      applyNavigationSnapshot(resolution.nextState);
+      return true;
+    }
+    return false;
+  }, [applyNavigationSnapshot]);
+
+  useEffect(() => {
+    window.__foliostreamHandleBack = handleNavigateBack;
+    return () => {
+      if (window.__foliostreamHandleBack === handleNavigateBack) {
+        delete window.__foliostreamHandleBack;
+      }
+    };
+  }, [handleNavigateBack]);
+
   const handleSelectTagCloudFilter = useCallback((next: ActiveTagFilter | null) => {
+    const nextCategory = next?.kind === 'category' ? next.label : '全部';
+    const nextMode =
+      contentMode !== 'articles' && contentMode !== 'social' && contentMode !== 'video'
+        ? 'articles'
+        : contentMode;
+    recordBeforeNavigate({
+      activeTagFilter: next,
+      selectedCategory: nextCategory,
+      bottomTab: 'home',
+      contentMode: nextMode,
+    });
     setActiveTagFilter(next);
     setShowCategoryMenu(false);
-    if (next?.kind === 'category') {
-      setSelectedCategory(next.label);
-    } else if (!next) {
-      setSelectedCategory('全部');
-    } else {
-      setSelectedCategory('全部');
-    }
+    setSelectedCategory(nextCategory);
     setBottomTab('home');
-    if (contentMode !== 'articles' && contentMode !== 'social' && contentMode !== 'video') {
-      setContentMode('articles');
+    if (nextMode !== contentMode) {
+      setContentMode(nextMode);
     }
-  }, [contentMode]);
+  }, [contentMode, recordBeforeNavigate]);
 
   const filteredFeed = useMemo(() => {
     return rankedArticles.filter(({ article }) => {
@@ -549,7 +658,9 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
 
   const heroPrimary = useMemo(() => {
     if (!showHeroSpotlight) return null;
-    return filteredFeed.find((r) => r.article.coverImage) ?? filteredFeed[0];
+    const unreadFeed = filteredFeed.filter((r) => !r.article.read);
+    const pool = unreadFeed.length > 0 ? unreadFeed : filteredFeed;
+    return pool.find((r) => r.article.coverImage) ?? pool[0];
   }, [showHeroSpotlight, filteredFeed]);
 
   const heroSecondary = useMemo(() => {
@@ -580,6 +691,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
 
   const handleOpenArticle = useCallback(
     (article: Article) => {
+      recordBeforeNavigate({ mobileReaderOpen: true });
       setActiveArticleId(article.id);
       setMobileReaderOpen(true);
       setShowCategoryMenu(false);
@@ -598,7 +710,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
         void markClientArticleRead(article.id, true, activeUserId);
       }
     },
-    [reportEvent, activeUserId],
+    [recordBeforeNavigate, reportEvent, activeUserId],
   );
 
   const handleToggleRead = useCallback(
@@ -929,6 +1041,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
   };
 
   const handleSignIn = () => {
+    recordBeforeNavigate({ bottomTab: 'settings' });
     setBottomTab('settings');
   };
 
@@ -1012,6 +1125,8 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  const nextSourceId = item.id === 'home' ? null : selectedSourceId;
+                  recordBeforeNavigate({ bottomTab: item.id, selectedSourceId: nextSourceId });
                   setBottomTab(item.id);
                   if (item.id === 'home') setSelectedSourceId(null);
                 }}
@@ -1046,15 +1161,21 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                   key={sub.id}
                   type="button"
                   onClick={() => {
-                    setSelectedSourceId(isSelected ? null : sub.id);
-                    setBottomTab('home');
-                    setContentMode(
+                    const nextSourceId = isSelected ? null : sub.id;
+                    const nextMode =
                       sub.sourceType === 'video'
                         ? 'video'
                         : sub.sourceType === 'social'
                           ? 'social'
-                          : 'articles',
-                    );
+                          : 'articles';
+                    recordBeforeNavigate({
+                      selectedSourceId: nextSourceId,
+                      bottomTab: 'home',
+                      contentMode: nextMode,
+                    });
+                    setSelectedSourceId(nextSourceId);
+                    setBottomTab('home');
+                    setContentMode(nextMode);
                   }}
                   className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-xl text-xs transition-colors ${
                     isSelected
@@ -1087,8 +1208,21 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
           />
         </nav>
 
-        {/* Bottom Decoupled Server Web Admin Console Entry */}
-        <div className={`p-3 border-t ${borderCol}`}>
+        {/* Bottom Survey & Decoupled Server Web Admin Console Entry */}
+        <div className={`p-3 border-t space-y-2 ${borderCol}`}>
+          <button
+            type="button"
+            data-testid="sidebar-open-survey-btn"
+            onClick={() => setSurveyOpen(true)}
+            className={`w-full flex items-center justify-center gap-2 h-10 rounded-xl border text-xs font-medium transition-colors ${
+              isDark
+                ? 'bg-[#141416] hover:bg-[#1C1C1E] border-white/10 text-white'
+                : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-900'
+            }`}
+          >
+            <MessageSquarePlus className="w-3.5 h-3.5 text-[#FF5C00]" />
+            <span>提出新需求 / 反馈</span>
+          </button>
           <button
             type="button"
             onClick={onOpenAdminConsole}
@@ -1111,7 +1245,10 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
           {/* Left Avatar Circle */}
           <button
             type="button"
-            onClick={() => setBottomTab('settings')}
+            onClick={() => {
+              recordBeforeNavigate({ bottomTab: 'settings' });
+              setBottomTab('settings');
+            }}
             aria-label="个人账号与设置"
             className={`w-9 h-9 rounded-full border flex items-center justify-center text-xs font-semibold shrink-0 overflow-hidden ${
               isDark
@@ -1148,8 +1285,14 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                       key={cat}
                       type="button"
                       onClick={() => {
+                        const nextTag = cat === '全部' ? null : ({ kind: 'category', label: cat } as ActiveTagFilter);
+                        recordBeforeNavigate({
+                          selectedCategory: cat,
+                          activeTagFilter: nextTag,
+                          selectedSourceId: null,
+                        });
                         setSelectedCategory(cat);
-                        setActiveTagFilter(cat === '全部' ? null : { kind: 'category', label: cat });
+                        setActiveTagFilter(nextTag);
                         setSelectedSourceId(null);
                         setShowCategoryMenu(false);
                       }}
@@ -1170,8 +1313,21 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
             )}
           </div>
 
-          {/* Right Action Icons: Light/Dark Theme + Unread Toggle + Mark All Read */}
+          {/* Right Action Icons: Feedback Survey + Light/Dark Theme + Unread Toggle + Mark All Read */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="header-open-survey-btn"
+              onClick={() => setSurveyOpen(true)}
+              aria-label="提出新需求或反馈"
+              title="提出新需求 / 反馈"
+              className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                isDark ? 'text-white/90 hover:bg-white/10' : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <MessageSquarePlus className="w-4 h-4 text-[#FF5C00]" />
+            </button>
+
             <button
               type="button"
               onClick={() => updateThemeMode(isDark ? 'light' : 'dark')}
@@ -1274,7 +1430,10 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                         key={tab.id}
                         type="button"
                         data-testid={`content-tab-${tab.id}`}
-                        onClick={() => setContentMode(tab.id)}
+                        onClick={() => {
+                          recordBeforeNavigate({ contentMode: tab.id });
+                          setContentMode(tab.id);
+                        }}
                         aria-label={tab.label}
                         className={
                           active
@@ -1659,6 +1818,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                                     <button
                                       type="button"
                                       onClick={() => {
+                                        recordBeforeNavigate({ mobileReaderOpen: true });
                                         setOpenPopoverArticleId(null);
                                         setActiveArticleId(article.id);
                                         setMobileReaderOpen(true);
@@ -1720,6 +1880,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                     onLike={(art) => void handleLike(art)}
                     onDismiss={(art) => void handleDismiss(art)}
                     onAskGemini={(art) => {
+                      recordBeforeNavigate({ contentMode: 'chat' });
                       setChatContextArticle(art);
                       setContentMode('chat');
                     }}
@@ -1739,7 +1900,10 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                   </h2>
                   <button
                     type="button"
-                    onClick={() => setBottomTab('discover')}
+                    onClick={() => {
+                      recordBeforeNavigate({ bottomTab: 'discover' });
+                      setBottomTab('discover');
+                    }}
                     className="inline-flex items-center gap-1 text-xs font-semibold text-[#FF5C00]"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1758,15 +1922,20 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedSourceId(sub.id);
-                            setBottomTab('home');
-                            setContentMode(
+                            const nextMode =
                               sub.sourceType === 'video'
                                 ? 'video'
                                 : sub.sourceType === 'social'
                                   ? 'social'
-                                  : 'articles',
-                            );
+                                  : 'articles';
+                            recordBeforeNavigate({
+                              selectedSourceId: sub.id,
+                              bottomTab: 'home',
+                              contentMode: nextMode,
+                            });
+                            setSelectedSourceId(sub.id);
+                            setBottomTab('home');
+                            setContentMode(nextMode);
                           }}
                           className={`w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left ${
                             isDark ? 'hover:bg-white/[0.04]' : 'hover:bg-slate-50'
@@ -1966,6 +2135,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                 <button
                   type="button"
                   onClick={() => {
+                    recordBeforeNavigate({ bottomTab: 'home', contentMode: 'vision' });
                     setBottomTab('home');
                     setContentMode('vision');
                   }}
@@ -1978,6 +2148,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
                 <button
                   type="button"
                   onClick={() => {
+                    recordBeforeNavigate({ bottomTab: 'home', contentMode: 'chat' });
                     setBottomTab('home');
                     setContentMode('chat');
                   }}
@@ -2006,6 +2177,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
               onSignIn={handleSignIn}
               onSignOut={() => void handleSignOut()}
               onOpenAdminConsole={onOpenAdminConsole}
+              onOpenSurvey={() => setSurveyOpen(true)}
               cloudApiConfigured={cloudPolicy.apiKeyConfigured}
             />
           )}
@@ -2043,15 +2215,34 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
             onLike={(art) => void handleLike(art)}
             onDismiss={(art) => void handleDismiss(art)}
             onAskGemini={(art) => {
+              recordBeforeNavigate({
+                mobileReaderOpen: false,
+                bottomTab: 'home',
+                contentMode: 'chat',
+              });
               setChatContextArticle(art);
               setMobileReaderOpen(false);
               setBottomTab('home');
               setContentMode('chat');
             }}
-            onCloseMobile={() => setMobileReaderOpen(false)}
+            onCloseMobile={() => {
+              if (!handleNavigateBack()) {
+                setMobileReaderOpen(false);
+              }
+            }}
           />
         </div>
       )}
+
+      {/* PostHog Survey Feedback & Feature Demand Sheet */}
+      <SurveyFeedbackSheet
+        open={surveyOpen}
+        theme={themeMode}
+        currentTab={bottomTab}
+        contentMode={contentMode}
+        activeArticleTitle={mobileReaderOpen ? activeArticle?.title : undefined}
+        onClose={() => setSurveyOpen(false)}
+      />
 
       {/* Android Folo Bottom 4-Tab Thumb Bar (Mobile & Tablet < lg) */}
       <nav
@@ -2073,6 +2264,7 @@ export const FoloClientApp: React.FC<Props> = ({ onOpenAdminConsole }) => {
               key={item.id}
               type="button"
               onClick={() => {
+                recordBeforeNavigate({ bottomTab: item.id, mobileReaderOpen: false });
                 setBottomTab(item.id);
                 setMobileReaderOpen(false);
               }}

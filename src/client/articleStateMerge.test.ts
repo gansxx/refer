@@ -37,6 +37,7 @@ function makeRanked(article: Article, finalScore = 0.85): RankedArticle {
       freshness: 0.9,
       explorationBonus: 0.05,
       qualityPrior: 0.8,
+      readPenalty: 0,
       mmrPenalty: 0,
     },
     reason: '测试排序',

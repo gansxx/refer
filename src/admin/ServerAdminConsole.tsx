@@ -1874,20 +1874,30 @@ export const ServerAdminConsole: React.FC<Props> = ({
                     <div className="rounded-xl bg-blue-50/70 border border-blue-200/70 p-3.5 text-[11px] text-slate-700 space-y-1 leading-relaxed">
                       <div className="font-semibold text-[#1D4ED8] flex items-center gap-1.5">
                         <Bot className="w-3.5 h-3.5" />
-                        <span>AI 动态抓取执行机制（安全沙箱声明式规则）</span>
+                        <span>持久化定时调度机制（Cloudflare Cron + D1 / 本地磁盘）</span>
                       </div>
                       <p>
-                        遇到未提供 RSS 的网页时，服务端会调用 Gemini 分析页面结构，生成安全的声明式抓取规则与等效脚本预览：先与已抓取 URL 集合比对，若无更新则直接跳过，仅爬取新内容正文。
+                        云端由 Cloudflare Cron Trigger（<code className="font-mono">*/15 * * * *</code>）驱动并配合 D1 分布式租约锁防重入；本地服务持久化调度状态与抓取游标，重启后自动补跑逾期任务。
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
-                      <span>
-                        上次执行：
-                        {schedulerConfig.lastRunAt
-                          ? new Date(schedulerConfig.lastRunAt).toLocaleString('zh-CN')
-                          : '尚未运行'}
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1">
+                      <div className="space-y-0.5">
+                        <div>
+                          上次执行：
+                          {schedulerConfig.lastRunAt
+                            ? new Date(schedulerConfig.lastRunAt).toLocaleString('zh-CN')
+                            : '尚未运行'}
+                        </div>
+                        <div>
+                          下次计划执行：
+                          {schedulerConfig.enabled
+                            ? schedulerConfig.nextRunAt
+                              ? new Date(schedulerConfig.nextRunAt).toLocaleString('zh-CN')
+                              : '等待调度周期'
+                            : '已暂停'}
+                        </div>
+                      </div>
                       <button
                         type="submit"
                         disabled={savingScheduler}

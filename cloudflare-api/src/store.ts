@@ -35,10 +35,12 @@ import {
 } from '../../src/data/seedData.ts';
 import {
   computeInterestProfile,
+  DEFAULT_READ_PENALTY,
   DEFAULT_RECOMMENDER_PARAMS,
   INTERACTION_WEIGHTS,
   rankArticles,
 } from '../../src/lib/recommender.ts';
+import { computeNextRunAt } from '../../server/schedulerPolicy.ts';
 
 export const DEFAULT_ADMIN_USER_ID = 'usr-admin-1';
 
@@ -75,11 +77,11 @@ const DEFAULT_LIFECYCLE_CONFIG: ArticleLifecycleConfig = {
 };
 
 const DEFAULT_SCHEDULER_CONFIG: SchedulerConfig = {
-  enabled: false,
+  enabled: true,
   intervalMinutes: 60,
   fetchFullContent: true,
   autoSummarizeNew: false,
-  lastRunSummary: '尚未执行自动拉取（可点击立即增量拉取）',
+  lastRunSummary: '已启用持久化定时拉取，等待首个调度周期或点击立即拉取',
   logs: [],
 };
 
@@ -517,6 +519,7 @@ export class D1FolioStore {
         mmrLambda: DEFAULT_RECOMMENDER_PARAMS.mmrLambda,
         timeDecayRate: DEFAULT_RECOMMENDER_PARAMS.timeDecayRate,
         freshnessWeight: DEFAULT_RECOMMENDER_PARAMS.freshnessWeight ?? 0.32,
+        readPenalty: DEFAULT_RECOMMENDER_PARAMS.readPenalty ?? DEFAULT_READ_PENALTY,
         explorationAlpha: DEFAULT_RECOMMENDER_PARAMS.explorationAlpha,
         topicBoosts: {
           'AI 前沿': 0,
@@ -577,6 +580,9 @@ export class D1FolioStore {
     }
     if (typeof next.freshnessWeight === 'number' && !Number.isNaN(next.freshnessWeight)) {
       p.freshnessWeight = Math.max(0.1, Math.min(0.6, next.freshnessWeight));
+    }
+    if (typeof next.readPenalty === 'number' && !Number.isNaN(next.readPenalty)) {
+      p.readPenalty = Math.max(0, Math.min(0.95, next.readPenalty));
     }
     if (typeof next.explorationAlpha === 'number' && !Number.isNaN(next.explorationAlpha)) {
       p.explorationAlpha = Math.max(0, Math.min(0.8, next.explorationAlpha));
@@ -1043,7 +1049,45 @@ export class D1FolioStore {
 
   // ---------- Configs & Stats ----------
   async getSchedulerConfig(): Promise<SchedulerConfig> {
-    return this.getState<SchedulerConfig>('scheduler_config', { ...DEFAULT_SCHEDULER_CONFIG });
+    const cfg = await this.getState<SchedulerConfig>('scheduler_config', {
+      ...DEFAULT_SCHEDULER_CONFIG,
+    });
+    if (cfg.enabled && !cfg.nextRunAt) {
+      const lastRunMs = cfg.lastRunAt ? Date.parse(cfg.lastRunAt) : Number.NaN;
+      const baseMs = Number.isFinite(lastRunMs) ? lastRunMs : Date.now();
+      cfg.nextRunAt = computeNextRunAt(cfg.intervalMinutes, baseMs);
+    }
+    return cfg;
+  }
+
+  async acquireSchedulerLock(owner: string, leaseMs = 240_000): Promise<boolean> {
+    const now = Date.now();
+    const existing = await this.getState<{
+      owner?: string;
+      acquiredAt?: number;
+      expiresAt?: number;
+    } | null>('scheduler_lock', null);
+    if (
+      existing &&
+      typeof existing.expiresAt === 'number' &&
+      existing.expiresAt > now &&
+      existing.owner !== owner
+    ) {
+      return false;
+    }
+    await this.setState('scheduler_lock', {
+      owner,
+      acquiredAt: now,
+      expiresAt: now + Math.max(10_000, leaseMs),
+    });
+    return true;
+  }
+
+  async releaseSchedulerLock(owner: string): Promise<void> {
+    const existing = await this.getState<{ owner?: string } | null>('scheduler_lock', null);
+    if (existing && existing.owner === owner) {
+      await this.setState('scheduler_lock', null);
+    }
   }
 
   async updateSchedulerConfig(patch: Partial<SchedulerConfig>): Promise<SchedulerConfig> {

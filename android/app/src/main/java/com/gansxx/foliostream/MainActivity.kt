@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -41,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private val updaterExecutor = Executors.newSingleThreadExecutor()
     private var pendingInstallApk: File? = null
     private var progressDialog: AlertDialog? = null
+    private var lastRootBackPressMs = 0L
+    private var backDispatchInFlight = false
 
     private val installPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -156,11 +159,33 @@ class MainActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (webView.canGoBack()) {
-                        webView.goBack()
-                    } else {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
+                    if (backDispatchInFlight) return
+                    backDispatchInFlight = true
+                    webView.evaluateJavascript(
+                        "(function(){ return typeof window.__foliostreamHandleBack === 'function' ? Boolean(window.__foliostreamHandleBack()) : false; })()",
+                    ) { rawResult ->
+                        backDispatchInFlight = false
+                        if (isFinishing || isDestroyed) return@evaluateJavascript
+                        if (BackNavigationPolicy.wasHandledByWebApp(rawResult)) {
+                            lastRootBackPressMs = 0L
+                            return@evaluateJavascript
+                        }
+                        if (webView.canGoBack()) {
+                            lastRootBackPressMs = 0L
+                            webView.goBack()
+                            return@evaluateJavascript
+                        }
+                        val now = System.currentTimeMillis()
+                        if (BackNavigationPolicy.shouldExitOnRootBack(lastRootBackPressMs, now)) {
+                            finish()
+                        } else {
+                            lastRootBackPressMs = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                "再滑一次退出墨流 FolioStream",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                 }
             },
